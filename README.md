@@ -1,5 +1,7 @@
 # rstex2word-gui — Tex Word Studio
 
+English | [简体中文](README-CN.md)
+
 **Tex Word Studio** is a desktop workspace that turns LaTeX projects into
 editable Microsoft Word documents. It is a Tauri v2 port of the upstream
 Python/FastAPI **tex2word-gui** app: the entire backend runs in Rust with no

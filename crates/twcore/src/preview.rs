@@ -37,6 +37,70 @@ pub fn escape(s: &str) -> String {
     out
 }
 
+/// Only web and mail links are live in the preview: an `\href{javascript:...}`
+/// in an imported project must not run when clicked.
+fn safe_href(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "mailto:", "#"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+/// Rewrite display math into what `latex2mathml` accepts: it knows `align`
+/// and `matrix` but not their siblings, rows need an environment around them,
+/// and numbering commands mean nothing to it.
+fn displayable(latex: &str) -> String {
+    static NUMBERING: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    let numbering = NUMBERING.get_or_init(|| {
+        fancy_regex::Regex::new(
+            r"\\(?:label|tag\*?)\s*\{(?:[^{}]|\{[^{}]*\})*\}|\\(?:notag|nonumber)(?![A-Za-z])",
+        )
+        .unwrap()
+    });
+    let mut out = numbering.replace_all(latex, "").into_owned();
+    for (from, to) in [
+        ("{aligned}", "{align}"),
+        ("{alignedat}", "{align}"),
+        ("{split}", "{align}"),
+        ("{gathered}", "{matrix}"),
+    ] {
+        out = out.replace(from, to);
+    }
+    out = out
+        .replace("\\begin{cases}", "\\left\\{\\begin{matrix}")
+        .replace("\\end{cases}", "\\end{matrix}\\right.");
+    // bare rows (the body of an align or gather)
+    if !out.trim_start().starts_with("\\begin") && has_top_level_rows(&out) {
+        out = format!(
+            "\\begin{{align}}{}\\end{{align}}",
+            out.trim().trim_end_matches("\\\\")
+        );
+    }
+    out
+}
+
+/// Whether there is a `\\` or `&` outside every environment.
+fn has_top_level_rows(latex: &str) -> bool {
+    let mut depth = 0i32;
+    let mut rest = latex;
+    while let Some(c) = rest.chars().next() {
+        if rest.starts_with("\\begin{") {
+            depth += 1;
+        } else if rest.starts_with("\\end{") {
+            depth -= 1;
+        } else if depth == 0 && (rest.starts_with("\\\\") || c == '&') {
+            return true;
+        }
+        // skip an escaped character (\&, \\) as one
+        let mut len = c.len_utf8();
+        if c == '\\' {
+            len += rest[1..].chars().next().map_or(0, char::len_utf8);
+        }
+        rest = &rest[len..];
+    }
+    false
+}
+
 /// MathML cache (`functools.lru_cache(8192)` upstream). Keyed by (latex, block).
 fn math_cache() -> &'static Mutex<HashMap<(String, bool), String>> {
     static CACHE: std::sync::OnceLock<Mutex<HashMap<(String, bool), String>>> =
@@ -107,7 +171,10 @@ pub fn math_html(latex: &str, block: bool) -> String {
     if let Some(hit) = math_cache().lock().unwrap().get(&key) {
         return hit.clone();
     }
-    let expanded = expand_math_aliases(latex);
+    let mut expanded = expand_math_aliases(latex);
+    if block {
+        expanded = displayable(&expanded);
+    }
     let out = match latex2mathml::latex_to_mathml(&expanded, latex2mathml::DisplayStyle::Inline) {
         Ok(mut mml) => {
             if block {
@@ -160,9 +227,57 @@ fn anchor(label: Option<&str>, labels: &Dict<LabelInfo>, fallback: &str) -> Stri
 #[derive(Default)]
 struct Numberer {
     by_section: bool,
-    sec: [i64; 7],
-    counters: HashMap<&'static str, i64>,
-    cur_section: i64,
+    sec: [i64; 4],
+    part: i64,
+    in_appendix: bool,
+    counters: HashMap<String, i64>,
+    /// the top-level number that prefixes `by_section` numbers
+    cur_section: String,
+}
+
+/// The display numbers of one document, from a single walk in writer order.
+#[derive(Default)]
+struct Numbers {
+    /// `\label` -> what `\ref` prints for it
+    labels: HashMap<String, String>,
+    /// block address -> its number (absent: the block prints none)
+    blocks: HashMap<usize, String>,
+    /// equation block address -> what each numbered or tagged line shows
+    equations: HashMap<usize, Vec<String>>,
+}
+
+fn key_of(b: &Block) -> usize {
+    b as *const Block as usize
+}
+
+fn letter(n: i64) -> String {
+    let n = (n.max(1) - 1) % 26;
+    char::from(b'A' + n as u8).to_string()
+}
+
+fn roman(mut n: i64) -> String {
+    let mut out = String::new();
+    for (v, r) in [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while n >= v {
+            out.push_str(r);
+            n -= v;
+        }
+    }
+    out
 }
 
 impl Numberer {
@@ -173,33 +288,65 @@ impl Numberer {
         }
     }
 
-    fn heading(&mut self, level: i64, numbered: bool) -> String {
-        if !numbered {
-            return String::new();
+    /// Word numbers heading levels 1–4; deeper ones and `\section*` get none.
+    fn heading(&mut self, h: &Heading) -> Option<String> {
+        if !h.numbered {
+            return None;
         }
-        let level = level.clamp(1, 6) as usize;
-        self.sec[level - 1] += 1;
+        if h.part {
+            self.part += 1;
+            return Some(roman(self.part));
+        }
+        if !(1..=4).contains(&h.level) {
+            return None;
+        }
+        let level = h.level as usize;
+        if h.appendix && !self.in_appendix {
+            self.in_appendix = true;
+            self.sec = [0; 4];
+        }
+        match h.number_start.as_deref().filter(|s| !s.is_empty()) {
+            // \setcounter{section}: the numbering restarts at these values
+            Some(start) if !h.appendix => {
+                for (slot, value) in self.sec.iter_mut().zip(start) {
+                    *slot = *value;
+                }
+            }
+            _ => self.sec[level - 1] += 1,
+        }
         for s in self.sec.iter_mut().skip(level) {
             *s = 0;
         }
+        let parts: Vec<String> = self.sec[..level]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                if i == 0 && h.appendix {
+                    letter(*n)
+                } else {
+                    n.to_string()
+                }
+            })
+            .collect();
         if level == 1 {
-            self.cur_section = self.sec[0];
+            self.cur_section = parts[0].clone();
             if self.by_section {
                 self.counters.clear();
             }
         }
-        self.sec[..level]
-            .iter()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(".")
+        Some(parts.join("."))
     }
 
-    fn item(&mut self, kind: &'static str) -> String {
-        let n = self.counters.entry(kind).or_insert(0);
+    fn item(&mut self, kind: &str) -> String {
+        let by_section = self.by_section;
+        self.item_within(kind, by_section)
+    }
+
+    fn item_within(&mut self, kind: &str, by_section: bool) -> String {
+        let n = self.counters.entry(kind.to_string()).or_insert(0);
         *n += 1;
         let n = *n;
-        if self.by_section && self.cur_section > 0 {
+        if by_section && !self.cur_section.is_empty() {
             format!("{}.{n}", self.cur_section)
         } else {
             n.to_string()
@@ -207,53 +354,171 @@ impl Numberer {
     }
 }
 
-/// Pass 1 — record number-by-label so forward `\ref`s resolve.
-fn assign_numbers(blocks: &[Block], num: &mut Numberer, out: &mut HashMap<String, String>) {
+/// Number one equation block line by line, as the writer does: a multi-line
+/// `align` numbers every line, `multline` only its last, `\tag` replaces the
+/// number and `\notag` drops it. The preview shows one column of numbers.
+fn number_equation(m: &MathBlock, num: &mut Numberer, out: &mut Numbers) -> Vec<String> {
+    let collapse =
+        !(m.numbered && matches!(m.env.as_str(), "align" | "alignat" | "flalign" | "eqnarray"));
+    let tags = &m.line_tags;
+    if !m.numbered && tags.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    let lines = tex2word_math::omml::render_block_lines(&strip_markers(&m.latex), collapse)
+        .map_or(1, |l| l.len());
+    let multline = m.env.starts_with("multline") && lines > 1;
+    let nonempty = |t: &&String| !t.is_empty();
+    let whole_tag: Option<&str> = tags
+        .iter()
+        .flatten()
+        .find(nonempty)
+        .map(String::as_str)
+        .or_else(|| tags.iter().flatten().next().map(|_| ""));
+    let mut shown = Vec::new();
+    for idx in 0..lines {
+        let last = idx + 1 == lines;
+        let label: Option<&String> = if multline {
+            last.then(|| {
+                m.label
+                    .iter()
+                    .find(nonempty)
+                    .or_else(|| m.line_labels.iter().flatten().find(nonempty))
+            })
+            .flatten()
+        } else if idx < m.line_labels.len() {
+            m.line_labels[idx].as_ref()
+        } else if idx == 0 && m.line_labels.is_empty() {
+            m.label.as_ref()
+        } else {
+            None
+        };
+        let tag = if multline {
+            if last {
+                whole_tag
+            } else {
+                Some("")
+            }
+        } else if lines == 1 && tags.len() > 1 {
+            whole_tag
+        } else {
+            tags.get(idx).and_then(|t| t.as_deref())
+        };
+        let (display, reference) = match tag {
+            None if m.numbered => {
+                let n = num.item("Equation");
+                (format!("({n})"), n)
+            }
+            Some(t) if !t.is_empty() => {
+                // "(A)" from \tag{A}, "A" from \tag*{A}
+                let inner = t.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+                (t.to_string(), inner.unwrap_or(t).to_string())
+            }
+            _ => continue,
+        };
+        if let Some(label) = label.filter(|l| !l.is_empty()) {
+            out.labels.insert(label.clone(), strip_markers(&reference));
+        }
+        shown.push(strip_markers(&display));
+    }
+    shown
+}
+
+/// Record every number, so forward `\ref`s resolve.
+fn assign_numbers(blocks: &[Block], num: &mut Numberer, out: &mut Numbers) {
     for b in blocks {
         match b {
             Block::Heading(h) => {
-                let n = num.heading(h.level, h.numbered);
-                if let Some(label) = &h.label {
-                    out.insert(label.clone(), n);
+                if let Some(n) = num.heading(h) {
+                    if let Some(label) = &h.label {
+                        out.labels.insert(label.clone(), n.clone());
+                    }
+                    out.blocks.insert(key_of(b), n);
                 }
             }
-            Block::MathBlock(m) if m.numbered => {
-                let n = num.item("equation");
-                if let Some(label) = &m.label {
-                    out.insert(label.clone(), n);
+            Block::MathBlock(m) => {
+                let shown = number_equation(m, num, out);
+                if !shown.is_empty() {
+                    out.equations.insert(key_of(b), shown);
                 }
             }
             Block::Figure(f) => {
-                let n = num.item("figure");
-                if let Some(label) = &f.label {
-                    out.insert(label.clone(), n);
+                assign_numbers(&f.blocks, num, out);
+                if f.caption.is_some() && f.caption_numbered {
+                    let n = num.item("Figure");
+                    let subs = f.subfigures.iter().map(|s| &s.label);
+                    for label in std::iter::once(&f.label).chain(subs).flatten() {
+                        out.labels.insert(label.clone(), n.clone());
+                    }
+                    out.blocks.insert(key_of(b), n);
                 }
             }
             Block::Table(t) => {
-                let n = num.item("table");
-                if let Some(label) = &t.label {
-                    out.insert(label.clone(), n);
+                if t.caption.is_some() && t.caption_numbered {
+                    let n = num.item("Table");
+                    if let Some(label) = &t.label {
+                        out.labels.insert(label.clone(), n.clone());
+                    }
+                    out.blocks.insert(key_of(b), n);
+                }
+                for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                    assign_numbers(&cell.blocks, num, out);
                 }
             }
+            Block::Algorithm(a) => {
+                if a.caption.is_some() || a.label.as_ref().is_some_and(|l| !l.is_empty()) {
+                    let n = num.item("Algorithm");
+                    if let Some(label) = &a.label {
+                        out.labels.insert(label.clone(), n.clone());
+                    }
+                    out.blocks.insert(key_of(b), n);
+                }
+            }
+            Block::CodeBlock(c) => {
+                let captioned = c.caption.as_ref().is_some_and(|c| !c.is_empty())
+                    || c.label.as_ref().is_some_and(|l| !l.is_empty());
+                if captioned && c.caption_numbered {
+                    let n = num.item("Listing");
+                    if let Some(label) = &c.label {
+                        out.labels.insert(label.clone(), n.clone());
+                    }
+                    out.blocks.insert(key_of(b), n);
+                }
+            }
+            Block::Theorem(t) => {
+                if let Some(counter) = t.counter.as_deref().filter(|c| !c.is_empty()) {
+                    let by_section = num.by_section
+                        || matches!(t.within.as_deref(), Some("section" | "chapter"));
+                    let n = num.item_within(counter, by_section);
+                    if let Some(label) = &t.label {
+                        out.labels.insert(label.clone(), n.clone());
+                    }
+                    out.blocks.insert(key_of(b), n);
+                }
+                assign_numbers(&t.blocks, num, out);
+            }
             Block::ItemList(l) => {
-                for it in &l.items {
+                for (i, it) in l.items.iter().enumerate() {
+                    if let (true, Some(label)) = (l.ordered, &it.label) {
+                        out.labels
+                            .insert(label.clone(), (l.start + i as i64).to_string());
+                    }
                     assign_numbers(&it.blocks, num, out);
                 }
             }
             Block::Quote(q) => assign_numbers(&q.blocks, num, out),
-            Block::Theorem(t) => assign_numbers(&t.blocks, num, out),
             _ => {}
         }
     }
 }
 
 struct Renderer<'a> {
-    labels: &'a Dict<LabelInfo>,
-    numbers: &'a HashMap<String, String>,
+    doc: &'a ir::Document,
+    numbers: &'a Numbers,
+    /// bookmark -> number, for the references the engine words
+    by_bookmark: HashMap<&'a str, &'a str>,
     asset_url: Option<AssetUrlFn<'a>>,
     fig_html: Option<FigHtmlFn<'a>>,
     src: Option<SrcFn<'a>>,
-    num: Numberer,
     outline: Vec<serde_json::Value>,
     words: i64,
     headings: i64,
@@ -263,22 +528,69 @@ struct Renderer<'a> {
     auto: i64,
 }
 
+/// The text the converter writes for one reference ("figs. 1 and 2",
+/// "eqs. (1) to (3)"): run its writer on a paragraph holding just the `Ref`,
+/// and put `number` (by bookmark) where each field sits.
+fn engine_ref_text(r: &Ref, doc: &ir::Document, number: &dyn Fn(&str) -> String) -> Option<String> {
+    let probe = ir::Document {
+        blocks: vec![Block::Paragraph(Paragraph {
+            inlines: vec![Inline::Ref(r.clone())],
+            ..Default::default()
+        })],
+        labels: doc.labels.clone(),
+        cref: doc.cref.clone(),
+        ..Default::default()
+    };
+    let mut report = ir::ConversionReport::new();
+    let mut writer = tex2word_backend::DocumentWriter::new(&mut report, Default::default());
+    let xml = String::from_utf8(writer.build(&probe).ok()?).ok()?;
+    let tree = roxmltree::Document::parse(&xml).ok()?;
+    let para = tree.descendants().find(|n| n.tag_name().name() == "p")?;
+    let mut out = String::new();
+    let mut in_field = false;
+    for n in para.descendants() {
+        match n.tag_name().name() {
+            "fldChar" => {
+                in_field = n
+                    .attributes()
+                    .any(|a| a.name() == "fldCharType" && a.value() != "end");
+            }
+            "instrText" => {
+                // "REF <bookmark> ..." or "PAGEREF <bookmark> ..."
+                if let Some(bookmark) = n.text().and_then(|t| t.split_whitespace().nth(1)) {
+                    out.push_str(&number(bookmark));
+                }
+            }
+            "t" if !in_field => out.push_str(n.text().unwrap_or("")),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 impl<'a> Renderer<'a> {
     fn new(
-        labels: &'a Dict<LabelInfo>,
-        numbers: &'a HashMap<String, String>,
-        by_section: bool,
+        doc: &'a ir::Document,
+        numbers: &'a Numbers,
         asset_url: Option<AssetUrlFn<'a>>,
         fig_html: Option<FigHtmlFn<'a>>,
         src: Option<SrcFn<'a>>,
     ) -> Self {
+        let by_bookmark = doc
+            .labels
+            .iter()
+            .filter_map(|(label, info)| {
+                let number = numbers.labels.get(label)?;
+                Some((info.bookmark.as_str(), number.as_str()))
+            })
+            .collect();
         Renderer {
-            labels,
+            doc,
             numbers,
+            by_bookmark,
             asset_url,
             fig_html,
             src,
-            num: Numberer::new(by_section),
             outline: Vec::new(),
             words: 0,
             headings: 0,
@@ -322,10 +634,19 @@ impl<'a> Renderer<'a> {
             }
             Inline::Link(l) => {
                 let inner = self.inlines(&l.inlines);
-                format!(
-                    "<a href=\"{}\" rel=\"noopener\">{inner}</a>",
-                    escape(&l.url)
-                )
+                let url = strip_markers(&l.url);
+                if let Some(label) = l.anchor.as_deref().filter(|a| !a.is_empty()) {
+                    // \hyperref: the bookmark the label resolved to
+                    let anch = sanitize_anchor(label);
+                    format!("<a href=\"#{anch}\">{inner}</a>")
+                } else if safe_href(&url) {
+                    format!(
+                        "<a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">{inner}</a>",
+                        escape(&url)
+                    )
+                } else {
+                    inner
+                }
             }
             Inline::LineBreak(_) => "<br>".to_string(),
             Inline::Colored(c) => {
@@ -376,12 +697,38 @@ impl<'a> Renderer<'a> {
     }
 
     fn render_ref(&mut self, n: &Ref) -> String {
-        let number = self.numbers.get(&n.key).cloned();
-        let info = self.labels.get(&n.key);
-        let anch = anchor(Some(&n.key), self.labels, "");
-        let label = number
-            .or_else(|| info.and_then(|i| i.name.clone()))
-            .unwrap_or_else(|| n.key.clone());
+        let info = self.doc.labels.get(&n.key);
+        let anch = anchor(Some(&n.key), &self.doc.labels, "");
+        let number = |bookmark: &str| -> String {
+            // a label the preview does not number keeps its title or key
+            let fallback = || {
+                self.doc
+                    .labels
+                    .iter()
+                    .find(|(_, i)| i.bookmark == bookmark)
+                    .map(|(label, i)| i.name.clone().unwrap_or_else(|| label.clone()))
+                    .unwrap_or_else(|| "??".to_string())
+            };
+            self.by_bookmark
+                .get(bookmark)
+                .map_or_else(fallback, |n| n.to_string())
+        };
+        // cleveref's and hyperref's named forms are worded by the engine
+        let named = matches!(n.style.as_str(), "abbrev" | "full" | "auto") || !n.more.is_empty();
+        let text = match &n.bookmark {
+            None => "??".to_string(),
+            Some(bookmark) => named
+                .then(|| engine_ref_text(n, self.doc, &number))
+                .flatten()
+                .unwrap_or_else(|| {
+                    let kind = info.map(|i| i.kind.as_str());
+                    if n.style == "eqref" && kind == Some("equation") {
+                        format!("({})", number(bookmark))
+                    } else {
+                        number(bookmark)
+                    }
+                }),
+        };
         let href = if anch.is_empty() {
             String::new()
         } else {
@@ -389,7 +736,7 @@ impl<'a> Renderer<'a> {
         };
         format!(
             "<a class=\"ref\"{href}>{}</a>",
-            escape(&strip_markers(&label))
+            escape(&strip_markers(&text))
         )
     }
 
@@ -423,7 +770,7 @@ impl<'a> Renderer<'a> {
 
     fn block(&mut self, b: &Block) -> String {
         match b {
-            Block::Heading(h) => self.heading(h),
+            Block::Heading(h) => self.heading(b, h),
             Block::Paragraph(p) => {
                 if marker_only(&p.inlines) {
                     // a marker placed before a display block: zero-height anchor
@@ -437,13 +784,22 @@ impl<'a> Renderer<'a> {
                     format!("<p{align}>{}</p>", self.inlines(&p.inlines))
                 }
             }
-            Block::MathBlock(m) => self.math_block(m),
-            Block::Figure(f) => self.figure(f),
-            Block::Table(t) => self.table(t),
+            Block::MathBlock(m) => self.math_block(b, m),
+            Block::Figure(f) => self.figure(b, f),
+            Block::Table(t) => self.table(b, t),
             Block::ItemList(l) => self.list(l),
             Block::CodeBlock(c) => {
+                let caption = c.caption.as_ref().map(|c| self.inlines(c));
+                let head = match (self.numbers.blocks.get(&key_of(b)), caption) {
+                    (Some(n), caption) => format!(
+                        "<p class=\"listing-cap\"><b>Listing {n}:</b> {}</p>",
+                        caption.unwrap_or_default()
+                    ),
+                    (None, Some(caption)) => format!("<p class=\"listing-cap\">{caption}</p>"),
+                    (None, None) => String::new(),
+                };
                 format!(
-                    "<pre><code>{}</code></pre>",
+                    "{head}<pre><code>{}</code></pre>",
                     escape(&strip_markers(&c.text))
                 )
             }
@@ -456,19 +812,39 @@ impl<'a> Renderer<'a> {
                     .map(|ti| format!(" ({})", self.inlines(ti)))
                     .unwrap_or_default();
                 let body = self.blocks(&t.blocks);
-                format!("<div class=\"theorem\"><b>{kind}{title}.</b> {body}</div>")
+                let number = self
+                    .numbers
+                    .blocks
+                    .get(&key_of(b))
+                    .map(|n| format!(" {n}"))
+                    .unwrap_or_default();
+                format!("<div class=\"theorem\"><b>{kind}{number}{title}.</b> {body}</div>")
             }
             Block::Algorithm(a) => {
-                let cap = a
-                    .caption
-                    .as_ref()
-                    .map(|c| self.inlines(c))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Algorithm".to_string());
+                let cap = a.caption.as_ref().map(|c| self.inlines(c));
+                let cap = match (self.numbers.blocks.get(&key_of(b)), cap) {
+                    (Some(n), Some(cap)) => format!("Algorithm {n}: {cap}"),
+                    (Some(n), None) => format!("Algorithm {n}"),
+                    (None, cap) => cap.unwrap_or_else(|| "Algorithm".to_string()),
+                };
+                let mut line_no = 0i64;
                 let lines: String = a
                     .lines
                     .iter()
-                    .map(|l| format!("<div>{}</div>", self.inlines(&l.inlines)))
+                    .map(|l| {
+                        let mut number = String::new();
+                        if a.line_numbers > 0 && l.number {
+                            line_no += 1;
+                            if line_no % a.line_numbers == 0 {
+                                number = format!("{line_no}: ");
+                            }
+                        }
+                        format!(
+                            "<div style=\"padding-left:{}em\">{number}{}</div>",
+                            l.indent.max(0) * 3 / 2,
+                            self.inlines(&l.inlines)
+                        )
+                    })
                     .collect();
                 format!("<div class=\"algorithm\"><b>{cap}</b>{lines}</div>")
             }
@@ -478,17 +854,22 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn heading(&mut self, h: &Heading) -> String {
+    fn heading(&mut self, b: &Block, h: &Heading) -> String {
         let level = h.level.clamp(1, 6);
         self.headings += 1;
-        let number = self.num.heading(h.level, h.numbered);
+        let number = self
+            .numbers
+            .blocks
+            .get(&key_of(b))
+            .cloned()
+            .unwrap_or_default();
         let prefix = if number.is_empty() {
             String::new()
         } else {
             format!("{number} ")
         };
         let anch = if h.label.is_some() {
-            anchor(h.label.as_deref(), self.labels, "")
+            anchor(h.label.as_deref(), &self.doc.labels, "")
         } else {
             String::new()
         };
@@ -508,59 +889,87 @@ impl<'a> Renderer<'a> {
         )
     }
 
-    fn math_block(&mut self, m: &MathBlock) -> String {
+    fn math_block(&mut self, b: &Block, m: &MathBlock) -> String {
         let latex = strip_markers(&m.latex);
-        if !m.numbered {
+        let Some(shown) = self.numbers.equations.get(&key_of(b)) else {
             return format!("<div class=\"matheq\">{}</div>", math_html(&latex, true));
-        }
-        let number = self.num.item("equation");
-        self.equations += 1;
-        let anch = if m.label.is_some() {
-            anchor(m.label.as_deref(), self.labels, "")
-        } else {
-            String::new()
         };
+        self.equations += shown.len() as i64;
+        let label = m
+            .label
+            .as_deref()
+            .or_else(|| m.line_labels.iter().flatten().next().map(String::as_str));
+        let anch = anchor(label, &self.doc.labels, "");
         let anch = if anch.is_empty() {
             self.auto_anchor()
         } else {
             anch
         };
+        let number = shown[0].trim_matches(|c| c == '(' || c == ')').to_string();
         self.outline.push(serde_json::json!({
-            "type": "equation", "number": number, "text": format!("Equation ({number})"),
+            "type": "equation", "number": number, "text": format!("Equation {}", shown[0]),
             "anchor": anch, "level": 0
         }));
+        let eqno: Vec<String> = shown.iter().map(|n| escape(n)).collect();
         format!(
-            "<div class=\"matheq\" id=\"{anch}\">{}<span class=\"eqno\">({number})</span></div>",
-            math_html(&latex, true)
+            "<div class=\"matheq\" id=\"{anch}\">{}<span class=\"eqno\">{}</span></div>",
+            math_html(&latex, true),
+            eqno.join("<br>")
         )
     }
 
-    fn figure(&mut self, f: &Figure) -> String {
-        let number = self.num.item("figure");
+    fn figure(&mut self, b: &Block, f: &Figure) -> String {
+        let number = self.numbers.blocks.get(&key_of(b)).cloned();
         self.figures += 1;
-        let anch = if f.label.is_some() {
-            anchor(f.label.as_deref(), self.labels, "")
-        } else {
-            String::new()
-        };
+        let anch = anchor(f.label.as_deref(), &self.doc.labels, "");
         let anch = if anch.is_empty() {
             self.auto_anchor()
         } else {
             anch
         };
-        let cap = f
-            .caption
-            .as_ref()
-            .map(|c| self.inlines(c))
-            .unwrap_or_default();
-        let label = format!("Figure {number}");
-        self.outline.push(serde_json::json!({
-            "type": "figure", "number": number, "text": label, "anchor": anch, "level": 0
-        }));
-        let img = self.figure_image(f);
-        format!(
-            "<figure id=\"{anch}\">{img}<figcaption><b>{label}.</b> {cap}</figcaption></figure>"
-        )
+        // the same choice of content as the converter: panels, else the
+        // figure's own blocks, else its graphic
+        let content = if !f.subfigures.is_empty() {
+            let mut panels = String::new();
+            for (i, sub) in f.subfigures.iter().enumerate() {
+                let panel = Figure {
+                    image: sub.image.clone(),
+                    source: f.source.clone(),
+                    ..Default::default()
+                };
+                let img = self.figure_image(&panel);
+                let cap = sub
+                    .caption
+                    .as_ref()
+                    .map(|c| self.inlines(c))
+                    .unwrap_or_default();
+                let letter = letter(i as i64 + 1).to_lowercase();
+                panels.push_str(&format!(
+                    "<div class=\"subfig\">{img}<div>({letter}) {cap}</div></div>"
+                ));
+            }
+            panels
+        } else if f.image.is_none() && !f.blocks.is_empty() {
+            self.blocks(&f.blocks)
+        } else {
+            self.figure_image(f)
+        };
+        let cap = f.caption.as_ref().map(|c| self.inlines(c));
+        let caption = match (number, cap) {
+            (Some(number), cap) => {
+                let label = format!("Figure {number}");
+                self.outline.push(serde_json::json!({
+                    "type": "figure", "number": number, "text": label, "anchor": anch, "level": 0
+                }));
+                format!(
+                    "<figcaption><b>{label}.</b> {}</figcaption>",
+                    cap.unwrap_or_default()
+                )
+            }
+            (None, Some(cap)) => format!("<figcaption>{cap}</figcaption>"),
+            (None, None) => String::new(),
+        };
+        format!("<figure id=\"{anch}\">{content}{caption}</figure>")
     }
 
     fn figure_image(&mut self, f: &Figure) -> String {
@@ -629,23 +1038,21 @@ impl<'a> Renderer<'a> {
         )
     }
 
-    fn table(&mut self, t: &Table) -> String {
-        let number = self.num.item("table");
+    fn table(&mut self, b: &Block, t: &Table) -> String {
+        let number = self.numbers.blocks.get(&key_of(b)).cloned();
         self.tables += 1;
-        let anch = if t.label.is_some() {
-            anchor(t.label.as_deref(), self.labels, "")
-        } else {
-            String::new()
-        };
+        let anch = anchor(t.label.as_deref(), &self.doc.labels, "");
         let anch = if anch.is_empty() {
             self.auto_anchor()
         } else {
             anch
         };
-        let label = format!("Table {number}");
-        self.outline.push(serde_json::json!({
-            "type": "table", "number": number, "text": label, "anchor": anch, "level": 0
-        }));
+        if let Some(number) = &number {
+            let label = format!("Table {number}");
+            self.outline.push(serde_json::json!({
+                "type": "table", "number": number, "text": label, "anchor": anch, "level": 0
+            }));
+        }
         // Grid simulation: a cell under a \multirow anchor still appears in
         // its TeX row, but in HTML the rowspan already occupies that slot —
         // emitting it shifts the rest of the row into phantom columns.
@@ -687,21 +1094,58 @@ impl<'a> Renderer<'a> {
             }
             rows_html.push_str(&format!("<tr>{cells}</tr>"));
         }
-        let caption = match &t.caption {
-            Some(cap) => format!("<caption><b>{label}.</b> {}</caption>", self.inlines(cap)),
-            None => format!("<caption><b>{label}.</b></caption>"),
+        let caption = t.caption.as_ref().map(|cap| {
+            let cap = self.inlines(cap);
+            match &number {
+                Some(n) => format!("<b>Table {n}.</b> {cap}"),
+                None => cap,
+            }
+        });
+        let subcaption = t.subcaption.as_deref().filter(|c| !c.is_empty());
+        let Some(sub) = subcaption else {
+            let side = if t.caption_above {
+                " style=\"caption-side:top\""
+            } else {
+                ""
+            };
+            let caption = caption
+                .map(|c| format!("<caption{side}>{c}</caption>"))
+                .unwrap_or_default();
+            return format!("<table id=\"{anch}\">{caption}{rows_html}</table>");
         };
-        format!("<table id=\"{anch}\">{caption}{rows_html}</table>")
+        // a sub-table panel: its "(a) ..." line sits between the table and
+        // the overall caption
+        let sub = format!("<p class=\"subcaption\">{}</p>", self.inlines(sub));
+        let caption = caption
+            .map(|c| format!("<figcaption>{c}</figcaption>"))
+            .unwrap_or_default();
+        let table = format!("<table id=\"{anch}\">{rows_html}</table>");
+        let (above, below) = if t.caption_above {
+            (caption, String::new())
+        } else {
+            (String::new(), caption)
+        };
+        let (sub_above, sub_below) = if t.subcaption_above {
+            (sub, String::new())
+        } else {
+            (String::new(), sub)
+        };
+        format!("{above}{sub_above}{table}{sub_below}{below}")
     }
 
     fn list(&mut self, l: &ItemList) -> String {
         let tag = if l.ordered { "ol" } else { "ul" };
+        let start = if l.ordered && l.start != 1 {
+            format!(" start=\"{}\"", l.start)
+        } else {
+            String::new()
+        };
         let items: String = l
             .items
             .iter()
             .map(|it| format!("<li>{}</li>", self.blocks(&it.blocks)))
             .collect();
-        format!("<{tag}>{items}</{tag}>")
+        format!("<{tag}{start}>{items}</{tag}>")
     }
 
     fn bibliography(&mut self, b: &Bibliography) -> String {
@@ -878,22 +1322,26 @@ pub fn render_document(
     src: Option<SrcFn>,
     title_src: Option<&str>,
 ) -> serde_json::Value {
-    let mut numbers = HashMap::new();
-    assign_numbers(
-        &doc.blocks,
-        &mut Numberer::new(number_by_section),
-        &mut numbers,
-    );
-
-    let mut r = Renderer::new(
-        &doc.labels,
-        &numbers,
-        number_by_section,
-        asset_url,
-        fig_html,
-        src,
-    );
     let meta = &doc.meta;
+    let mut numbers = Numbers::default();
+    let mut numberer = Numberer::new(number_by_section);
+    if let Some(abstract_) = &meta.abstract_ {
+        assign_numbers(abstract_, &mut numberer, &mut numbers);
+    }
+    assign_numbers(&doc.blocks, &mut numberer, &mut numbers);
+    // a sub-table panel and an extra \label print their target's number
+    for (label, target) in doc.sub_labels.iter() {
+        if let Some(n) = target.first().and_then(|k| numbers.labels.get(k)).cloned() {
+            numbers.labels.insert(label.clone(), n);
+        }
+    }
+    for (alias, kept) in doc.label_aliases.iter() {
+        if let Some(n) = numbers.labels.get(kept).cloned() {
+            numbers.labels.insert(alias.clone(), n);
+        }
+    }
+
+    let mut r = Renderer::new(doc, &numbers, asset_url, fig_html, src);
     let mut title_text: Option<String> = None;
     let mut raw: Vec<String> = Vec::new();
     if let Some(title) = &meta.title {
@@ -912,10 +1360,25 @@ pub fn render_document(
         ));
     }
     if let Some(abstract_) = &meta.abstract_ {
-        let body = r.blocks(abstract_);
-        raw.push(format!(
-            "<div class='abstract'><b>Abstract.</b> {body}</div>"
-        ));
+        let mut body = r.blocks(abstract_);
+        // the heading the document class prints with the abstract
+        let name = match meta.abstract_name.as_str() {
+            "" => "Abstract",
+            n => n,
+        };
+        let name = escape(&strip_markers(name));
+        let label = match meta.abstract_form.as_str() {
+            "none" => String::new(),
+            "runin" => format!("<b>{name}.</b> "),
+            "dash" => format!("<b><i>{name}—</i></b>"),
+            _ => format!("<b class='abstract-head'>{name}</b>"),
+        };
+        let run_in = matches!(meta.abstract_form.as_str(), "runin" | "dash");
+        match body.find('>').filter(|_| run_in && body.starts_with("<p")) {
+            Some(end) => body.insert_str(end + 1, &label),
+            None => body.insert_str(0, &label),
+        }
+        raw.push(format!("<div class='abstract'>{body}</div>"));
     }
     for b in &doc.blocks {
         raw.push(r.blocks(std::slice::from_ref(b)));
@@ -1049,6 +1512,83 @@ mod tests {
         // the equation sits in section 1 → (1.1); the table in section 2 → Table 2.1
         assert!(html.contains("(1.1)"), "eq by section: {html}");
         assert!(html.contains("Table 2.1."), "table by section");
+    }
+
+    fn html_of(tex: &str) -> String {
+        let data = render_document(&parse(tex), false, None, None, None, None);
+        data["html"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn references_read_as_in_the_document() {
+        let html = html_of("\\documentclass{article}\\usepackage{amsmath,cleveref}\\begin{document}\\setcounter{section}{3}\n\\section{A}\\label{s}\n\\begin{align}a\\label{x}\\\\ b\\notag\\\\ c\\label{y}\\end{align}\n\\begin{equation}d\\tag{Z}\\label{z}\\end{equation}\nP \\eqref{y}; Q \\cref{x,y}; R \\crefrange{x}{y}; S \\Cref{s}; T \\ref{z}.\\end{document}");
+        for want in [
+            ">4 A</h1>",
+            "class=\"eqno\">(1)<br>(2)</span>",
+            "class=\"eqno\">(Z)</span>",
+            ">(2)</a>",
+            ">eqs. (1) and (2)</a>",
+            ">eqs. (1) to (2)</a>",
+            ">Section 4</a>",
+            "T <a class=\"ref\" href=\"#z\">Z</a>",
+        ] {
+            assert!(html.contains(want), "{want} in {html}");
+        }
+    }
+
+    #[test]
+    fn floats_number_and_caption_as_in_the_document() {
+        // only captioned floats take a number; a caption written first stays
+        // above its table
+        let html = html_of("\\documentclass{article}\\begin{document}\\begin{tabular}{l}a\\end{tabular}\n\n\\begin{table}\\caption{Top}\\label{t}\\begin{tabular}{l}b\\end{tabular}\\end{table}\nSee \\ref{t}.\\end{document}");
+        assert!(
+            html.contains("<caption style=\"caption-side:top\"><b>Table 1.</b> Top</caption>"),
+            "{html}"
+        );
+        assert!(!html.contains("Table 2"), "{html}");
+        assert!(html.contains(">1</a>"), "{html}");
+    }
+
+    #[test]
+    fn abstract_heading_follows_the_class() {
+        let doc = "\\begin{document}\\begin{abstract}Short.\\end{abstract}\\end{document}";
+        let article = html_of(&format!("\\documentclass{{article}}{doc}"));
+        assert!(
+            article.contains("<b class='abstract-head'>Abstract</b>"),
+            "{article}"
+        );
+        let ieee = html_of(&format!("\\documentclass{{IEEEtran}}{doc}"));
+        assert!(ieee.contains("<p><b><i>Abstract—</i></b>Short."), "{ieee}");
+    }
+
+    #[test]
+    fn script_links_are_not_live() {
+        let html = html_of("\\documentclass{article}\\usepackage{hyperref}\\begin{document}\\href{javascript:alert(1)}{bad} \\href{https://example.org/?a=1&b=2}{good}\\end{document}");
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(html.contains("bad"), "{html}");
+        assert!(
+            html.contains("href=\"https://example.org/?a=1&amp;b=2\" target=\"_blank\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn multi_line_math_renders() {
+        for tex in [
+            r"a&=1\label{eq:a}\\ b&=2 \notag\\ c&=3",
+            r"x\\y\tag{A}",
+            r"\begin{aligned}a&=1\\ b&=2\end{aligned}",
+            r"f(x)=\begin{cases}a&x>0\\ b&x\le 0\end{cases}",
+            r"\begin{split}a&=1\end{split}",
+        ] {
+            let html = math_html(tex, true);
+            assert!(
+                html.starts_with("<math") && !html.contains("PARSE ERROR"),
+                "{tex}: {html}"
+            );
+        }
+        assert!(!has_top_level_rows(r"a \& b"));
+        assert!(!has_top_level_rows(r"\begin{matrix}a&b\end{matrix}"));
     }
 
     #[test]

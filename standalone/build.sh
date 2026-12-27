@@ -9,7 +9,7 @@
 #   Tex Word Studio_<ver>_<arch>.dmg - the disk image for distribution
 #
 # The app is fully self-contained: the SPA is embedded in the binary by
-# tauri-build, the converter (tex2word 2.0.1) is compiled in, and data lives
+# tauri-build, the converter (tex2word 2.5.0) is compiled in, and data lives
 # in ~/Library/Application Support/com.yfyang.rstex2word-gui/. No Python,
 # Node or server process is needed at runtime.
 #

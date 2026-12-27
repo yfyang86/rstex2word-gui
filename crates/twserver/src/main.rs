@@ -3,21 +3,24 @@
 //! drive the ported backend without Tauri.
 //!
 //! Usage: `twserver [--db PATH] [--static DIR] [--port N]`
+//!
+//! The API only answers this origin: requests from other web pages, or for a
+//! host name that isn't loopback, are refused.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderName, StatusCode};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tower_http::services::ServeDir;
 
-use twcore::{dispatch, App, Out};
+use twcore::{App, Out};
 
 #[tokio::main]
 async fn main() {
@@ -70,29 +73,26 @@ async fn main() {
     app_handle.workspace.flush_all();
 }
 
-async fn api_handler(
-    State(app): State<Arc<App>>,
-    Path(rest): Path<String>,
-    req: axum::http::Request<Body>,
-) -> Response {
+async fn api_handler(State(app): State<Arc<App>>, req: axum::http::Request<Body>) -> Response {
+    if !same_origin(req.headers()) {
+        let detail = json!({ "detail": "cross-origin requests are refused" });
+        return (StatusCode::FORBIDDEN, Json(detail)).into_response();
+    }
     let method = req.method().as_str().to_string();
     let query = req
         .uri()
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    let path = format!("/api/{}{}", rest, query);
+    // still percent-encoded: the router decodes each segment itself, once
+    let path = format!("{}{}", req.uri().path(), query);
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let token = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string));
+    let token = request_token(req.headers(), &query);
     let bytes = axum::body::to_bytes(req.into_body(), 512 * 1024 * 1024)
         .await
         .unwrap_or_default();
@@ -112,7 +112,11 @@ async fn api_handler(
             detail: format!("internal: {e}"),
         })
     });
-    match result {
+    let cookie = result
+        .as_ref()
+        .ok()
+        .and_then(|out| session_cookie(&path, out));
+    let mut response = match result {
         Ok(Out::Json(v, status)) if v.get("__sse").is_some() => {
             let events = v["__sse"].as_array().cloned().unwrap_or_default();
             let mut sse = String::new();
@@ -132,6 +136,83 @@ async fn api_handler(
                 StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             (status, Json(json!({ "detail": e.detail }))).into_response()
         }
+    };
+    if let Some(hv) = cookie.and_then(|c| header::HeaderValue::from_str(&c).ok()) {
+        response.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    response
+}
+
+const SESSION_COOKIE: &str = "tw_session";
+
+fn header_str(headers: &HeaderMap, name: impl header::AsHeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// The request is for a loopback name (so a rebound DNS name gets nothing)
+/// and, when a browser says where it comes from, from this very origin.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(host) = header_str(headers, header::HOST) else {
+        return false;
+    };
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    if !["127.0.0.1", "localhost", "::1"]
+        .iter()
+        .any(|l| name.eq_ignore_ascii_case(l))
+    {
+        return false;
+    }
+    if headers.contains_key(header::ORIGIN) {
+        let from = header_str(headers, header::ORIGIN).and_then(|o| {
+            o.strip_prefix("http://")
+                .or_else(|| o.strip_prefix("https://"))
+        });
+        if !from.is_some_and(|f| f.eq_ignore_ascii_case(host)) {
+            return false;
+        }
+    }
+    matches!(
+        header_str(headers, "sec-fetch-site"),
+        None | Some("same-origin" | "none")
+    )
+}
+
+/// The session token of a request. The Authorization header wins, then
+/// `?access_token=` (which the router reads itself), then the login cookie,
+/// which covers the uploads and links that can't set a header.
+fn request_token(headers: &HeaderMap, query: &str) -> Option<String> {
+    if let Some(t) =
+        header_str(headers, header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "))
+    {
+        return Some(t.to_string());
+    }
+    let in_query = query
+        .trim_start_matches('?')
+        .split('&')
+        .any(|p| p.starts_with("access_token="));
+    if in_query {
+        return None;
+    }
+    header_str(headers, header::COOKIE)?
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(name, _)| *name == SESSION_COOKIE)
+        .map(|(_, value)| value.to_string())
+}
+
+/// `Set-Cookie` for a successful login, registration or logout.
+fn session_cookie(path: &str, out: &Out) -> Option<String> {
+    let attrs = "HttpOnly; SameSite=Strict; Path=/";
+    match (path, out) {
+        ("/api/auth/login" | "/api/auth/register", Out::Json(v, _)) => {
+            let token = v["token"].as_str()?;
+            Some(format!("{SESSION_COOKIE}={token}; {attrs}"))
+        }
+        ("/api/auth/logout", _) => Some(format!("{SESSION_COOKIE}=; Max-Age=0; {attrs}")),
+        _ => None,
     }
 }
 
@@ -237,5 +318,63 @@ fn render(out: Out) -> Response {
             }
             resp
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (HeaderName::from_static(k), v.parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn only_this_origin_is_answered() {
+        let host = ("host", "127.0.0.1:8000");
+        assert!(same_origin(&headers(&[host])));
+        assert!(same_origin(&headers(&[("host", "[::1]:8000")])));
+        assert!(same_origin(&headers(&[
+            host,
+            ("origin", "http://127.0.0.1:8000"),
+            ("sec-fetch-site", "same-origin"),
+        ])));
+        for bad in [
+            &[][..],
+            &[("host", "evil.example:8000")][..],
+            &[host, ("origin", "http://evil.example")][..],
+            &[host, ("origin", "http://127.0.0.1:9999")][..],
+            &[host, ("origin", "null")][..],
+            &[host, ("sec-fetch-site", "cross-site")][..],
+            &[host, ("sec-fetch-site", "same-site")][..],
+        ] {
+            assert!(!same_origin(&headers(bad)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_header_beats_the_query_which_beats_the_cookie() {
+        let both = headers(&[
+            ("authorization", "Bearer h"),
+            ("cookie", "a=1; tw_session=c"),
+        ]);
+        assert_eq!(request_token(&both, "").as_deref(), Some("h"));
+        let cookie = headers(&[("cookie", "a=1; tw_session=c")]);
+        assert_eq!(request_token(&cookie, "").as_deref(), Some("c"));
+        assert_eq!(request_token(&cookie, "?x=1&access_token=q"), None);
+        assert_eq!(request_token(&HeaderMap::new(), ""), None);
+    }
+
+    #[test]
+    fn login_sets_the_cookie_and_logout_clears_it() {
+        let ok = Out::Json(json!({ "token": "t" }), 200);
+        let set = session_cookie("/api/auth/login", &ok).unwrap();
+        assert!(set.starts_with("tw_session=t;") && set.contains("SameSite=Strict"));
+        let clear = session_cookie("/api/auth/logout", &ok).unwrap();
+        assert!(clear.contains("Max-Age=0"));
+        assert_eq!(session_cookie("/api/projects", &ok), None);
     }
 }

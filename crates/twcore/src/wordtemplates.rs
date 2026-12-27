@@ -1002,6 +1002,82 @@ fn on_toggle(el: Option<roxmltree::Node>) -> Option<bool> {
     }
 }
 
+/// An uploaded template is untrusted: its parts are read up to this size...
+const MAX_PART_BYTES: u64 = 32 << 20;
+/// ...and may nest this deep (the XML parser recurses once per level).
+const MAX_XML_DEPTH: usize = 256;
+/// Longest `basedOn` chain that is followed.
+const MAX_STYLE_CHAIN: usize = 64;
+
+/// One XML part of an uploaded `.docx`, as text safe to hand to the parser.
+fn read_part(
+    z: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+) -> Result<String, TemplateError> {
+    use std::io::Read;
+    let bad = |why: String| TemplateError(format!("not a readable Word file: {name}: {why}"));
+    let f = z.by_name(name).map_err(|e| bad(e.to_string()))?;
+    let mut bytes = Vec::new();
+    f.take(MAX_PART_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| bad(e.to_string()))?;
+    if bytes.len() as u64 > MAX_PART_BYTES {
+        return Err(bad("the part is too large".into()));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if nests_too_deep(&text) {
+        return Err(bad("the XML is nested too deeply".into()));
+    }
+    Ok(text)
+}
+
+/// Whether elements nest past [`MAX_XML_DEPTH`], found without recursing.
+fn nests_too_deep(xml: &str) -> bool {
+    let mut rest = xml;
+    let mut depth = 0usize;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        let end = if rest.starts_with("<!--") {
+            rest.find("-->")
+        } else if rest.starts_with("<![CDATA[") {
+            rest.find("]]>")
+        } else if rest.starts_with("<?") {
+            rest.find("?>")
+        } else if rest.starts_with("</") {
+            depth = depth.saturating_sub(1);
+            rest.find('>')
+        } else {
+            // a start tag: `>` may appear inside a quoted attribute
+            let mut quote = None;
+            let mut previous = '<';
+            let mut end = None;
+            for (i, c) in rest.char_indices().skip(1) {
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    Some(_) => {}
+                    None if c == '"' || c == '\'' => quote = Some(c),
+                    None if c == '>' => {
+                        end = Some(i);
+                        break;
+                    }
+                    None => {}
+                }
+                previous = c;
+            }
+            if end.is_some() && previous != '/' && !rest.starts_with("<!") {
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return true;
+                }
+            }
+            end
+        };
+        let Some(end) = end else { break };
+        rest = &rest[end + 1..];
+    }
+    false
+}
+
 fn theme_of(z: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Value {
     let mut out =
         json!({ "major": null, "minor": null, "major_ea": null, "minor_ea": null, "colors": {} });
@@ -1013,15 +1089,9 @@ fn theme_of(z: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Value {
             .find(|n| n.starts_with("word/theme/") && n.ends_with(".xml"))
     };
     let Some(name) = name else { return out };
-    let Ok(bytes) = z.by_name(&name).map(|mut f| {
-        let mut b = Vec::new();
-        use std::io::Read;
-        f.read_to_end(&mut b).unwrap();
-        b
-    }) else {
+    let Ok(text) = read_part(z, &name) else {
         return out;
     };
-    let text = String::from_utf8_lossy(&bytes).into_owned();
     let Ok(doc) = roxmltree::Document::parse(&text) else {
         return out;
     };
@@ -1225,15 +1295,9 @@ fn props(
 }
 
 fn hf_text(z: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, part: &str) -> Vec<Value> {
-    use std::io::Read;
-    let Ok(mut f) = z.by_name(part) else {
+    let Ok(text) = read_part(z, part) else {
         return Vec::new();
     };
-    let mut bytes = Vec::new();
-    if f.read_to_end(&mut bytes).is_err() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
     let Ok(doc) = roxmltree::Document::parse(&text) else {
         return Vec::new();
     };
@@ -1329,7 +1393,6 @@ fn engine_styles() -> &'static std::collections::HashMap<String, Map<String, Val
 /// The effective look of the styles tex2word uses, the page and the
 /// headers/footers of any template `.docx`.
 pub fn styles_summary(docx: &[u8]) -> Result<Value, TemplateError> {
-    use std::io::Read;
     let cursor = std::io::Cursor::new(docx);
     let mut z = zip::ZipArchive::new(cursor)
         .map_err(|e| TemplateError(format!("not a readable Word file: {e}")))?;
@@ -1339,13 +1402,7 @@ pub fn styles_summary(docx: &[u8]) -> Result<Value, TemplateError> {
             "this .docx has no styles (word/styles.xml)".into(),
         ));
     }
-    let styles_bytes = {
-        let mut f = z.by_name("word/styles.xml").unwrap();
-        let mut b = Vec::new();
-        f.read_to_end(&mut b).unwrap();
-        b
-    };
-    let styles_text = String::from_utf8_lossy(&styles_bytes).into_owned();
+    let styles_text = read_part(&mut z, "word/styles.xml")?;
     let root = roxmltree::Document::parse(&styles_text)
         .map_err(|e| TemplateError(format!("not a readable Word file: {e}")))?;
     let theme = theme_of(&mut z);
@@ -1397,27 +1454,25 @@ pub fn styles_summary(docx: &[u8]) -> Result<Value, TemplateError> {
         .map(|(sid, _)| sid.clone())
         .unwrap_or_else(|| "Normal".to_string());
 
+    /// The style's properties laid over those of the styles it is based on.
     fn effective(
         sid: &str,
         by_id: &std::collections::HashMap<String, roxmltree::Node>,
         theme: &Value,
-        seen: &mut Vec<String>,
     ) -> Map<String, Value> {
-        let Some(s) = by_id.get(sid) else {
-            return Map::new();
-        };
-        if seen.contains(&sid.to_string()) {
-            return Map::new();
+        let mut chain: Vec<roxmltree::Node> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut next = Some(sid);
+        while let Some(id) = next.filter(|id| seen.len() < MAX_STYLE_CHAIN && seen.insert(*id)) {
+            let Some(s) = by_id.get(id) else { break };
+            chain.push(*s);
+            next = child(*s, "basedOn").and_then(|b| b.attribute((W, "val")));
         }
-        seen.push(sid.to_string());
-        let base_id = child(*s, "basedOn").and_then(|b| b.attribute((W, "val")));
-        let mut merged = match base_id {
-            Some(b) => effective(b, by_id, theme, seen),
-            None => Map::new(),
-        };
-        let mine = props(child(*s, "pPr"), child(*s, "rPr"), theme);
-        for (k, v) in mine {
-            merged.insert(k, v);
+        let mut merged = Map::new();
+        for s in chain.into_iter().rev() {
+            for (k, v) in props(child(s, "pPr"), child(s, "rPr"), theme) {
+                merged.insert(k, v);
+            }
         }
         merged
     }
@@ -1438,8 +1493,8 @@ pub fn styles_summary(docx: &[u8]) -> Result<Value, TemplateError> {
         } else {
             defaults.clone()
         };
-        if let Some(s) = by_id.get(sid) {
-            let eff = effective(sid, &by_id, &theme, &mut Vec::new());
+        if by_id.contains_key(sid) {
+            let eff = effective(sid, &by_id, &theme);
             base.insert("label".into(), Value::String(style_label(sid).into()));
             base.insert("defined".into(), Value::Bool(true));
             base.insert("id".into(), Value::String(sid.into()));
@@ -1465,7 +1520,7 @@ pub fn styles_summary(docx: &[u8]) -> Result<Value, TemplateError> {
             }
         }
         if !is_char && by_id.contains_key(&normal_id) {
-            let normal = effective(&normal_id, &by_id, &theme, &mut Vec::new());
+            let normal = effective(&normal_id, &by_id, &theme);
             // normal first, then engine definitions win
             let mut layer = normal;
             if let Some(own) = engine.get(sid) {
@@ -1489,13 +1544,8 @@ pub fn styles_summary(docx: &[u8]) -> Result<Value, TemplateError> {
     });
     let mut headers: Vec<Value> = Vec::new();
     if names.contains("word/document.xml") {
-        let doc_bytes = {
-            let mut f = z.by_name("word/document.xml").unwrap();
-            let mut b = Vec::new();
-            f.read_to_end(&mut b).unwrap();
-            b
-        };
-        if let Ok(doc) = roxmltree::Document::parse(&String::from_utf8_lossy(&doc_bytes)) {
+        let doc_text = read_part(&mut z, "word/document.xml")?;
+        if let Ok(doc) = roxmltree::Document::parse(&doc_text) {
             let sect = doc
                 .root_element()
                 .children()
@@ -1538,15 +1588,8 @@ pub fn styles_summary(docx: &[u8]) -> Result<Value, TemplateError> {
                 let mut rels: std::collections::HashMap<String, String> =
                     std::collections::HashMap::new();
                 if names.contains("word/_rels/document.xml.rels") {
-                    let rel_bytes = {
-                        let mut f = z.by_name("word/_rels/document.xml.rels").unwrap();
-                        let mut b = Vec::new();
-                        f.read_to_end(&mut b).unwrap();
-                        b
-                    };
-                    if let Ok(rdoc) =
-                        roxmltree::Document::parse(&String::from_utf8_lossy(&rel_bytes))
-                    {
+                    let rel_text = read_part(&mut z, "word/_rels/document.xml.rels")?;
+                    if let Ok(rdoc) = roxmltree::Document::parse(&rel_text) {
                         for r_ in rdoc
                             .descendants()
                             .filter(|n| n.has_tag_name((PKG, "Relationship")))
@@ -1688,5 +1731,56 @@ mod tests {
     fn unreadable_docx_is_an_error() {
         assert!(styles_summary(b"not a zip").is_err());
         assert!(template_docx("nope").is_err());
+    }
+
+    fn docx_with_styles(styles: &str) -> Vec<u8> {
+        zip_files(&[("word/styles.xml".into(), styles.into())])
+    }
+
+    const W_NS: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
+
+    #[test]
+    fn corrupt_parts_are_errors_not_panics() {
+        let mut data = docx_with_styles(&format!("<w:styles {W_NS}/>"));
+        // damage the stored checksum of the part (local and central records)
+        let crc_at = data.windows(4).position(|w| w == b"PK\x01\x02").unwrap() + 16;
+        for i in [14, crc_at] {
+            data[i] ^= 0xff;
+        }
+        assert!(styles_summary(&data).is_err());
+    }
+
+    #[test]
+    fn a_very_long_style_chain_is_cut_off() {
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let mut xml = format!("<w:styles {W_NS}>");
+                for i in 0..20_000 {
+                    xml.push_str(&format!(
+                        "<w:style w:styleId=\"S{i}\"><w:basedOn w:val=\"S{}\"/></w:style>",
+                        i + 1
+                    ));
+                }
+                xml.push_str("<w:style w:styleId=\"Normal\"><w:basedOn w:val=\"S0\"/></w:style>");
+                xml.push_str("</w:styles>");
+                assert!(styles_summary(&docx_with_styles(&xml)).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn deeply_nested_xml_is_refused() {
+        let xml = format!(
+            "<w:styles {W_NS}>{}{}</w:styles>",
+            "<w:a>".repeat(100_000),
+            "</w:a>".repeat(100_000)
+        );
+        assert!(styles_summary(&docx_with_styles(&xml)).is_err());
+        // self-closing siblings and `>` in attributes do not count as nesting
+        let flat = "<a b=\">/\"/><!-- <a> -->".repeat(1000);
+        assert!(!nests_too_deep(&flat));
     }
 }

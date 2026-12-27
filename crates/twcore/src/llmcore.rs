@@ -198,7 +198,9 @@ impl Provider {
             "api_base": self.api_base,
             "models": self.models,
             "default_model": if self.default_model.is_empty() { Value::Null } else { Value::String(self.default_model.clone()) },
-            "has_key": self.has_key(),
+            // the SPA reads this as "usable": a keyless local server is
+            "has_key": self.has_key() || !self.needs_key(),
+            "needs_key": self.needs_key(),
             "key_hint": self.key_hint,
             "api_key_env": self.api_key_env,
             "key_from": if !self.key_hint.is_empty() { Value::String("stored".into()) }
@@ -218,6 +220,17 @@ impl Provider {
                 .unwrap_or(false)
     }
 
+    /// False for a self-hosted server with no key configured at all
+    /// (Ollama, vLLM): requests to it go out without an auth header.
+    pub fn needs_key(&self) -> bool {
+        self.api_key_enc.is_some()
+            || self.api_key_env.is_some()
+            || reqwest::Url::parse(&self.api_base)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| HOSTED_APIS.contains(&h)))
+                .unwrap_or(false)
+    }
+
     /// The resolved key: env var first (fresh), else the stored secret.
     pub fn api_key(&self) -> Result<Option<String>, SecretError> {
         if let Some(env) = &self.api_key_env {
@@ -232,6 +245,22 @@ impl Provider {
         }
     }
 }
+
+/// `scheme://host:port` of a base URL; the text itself when it doesn't parse.
+fn origin_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|_| url.to_string())
+}
+
+/// The hosted vendors (the presets), which never answer without a key.
+const HOSTED_APIS: [&str; 5] = [
+    "api.openai.com",
+    "api.anthropic.com",
+    "api.deepseek.com",
+    "openrouter.ai",
+    "api.moonshot.cn",
+];
 
 pub struct ProviderStore<'a> {
     pub db: &'a crate::Database,
@@ -283,17 +312,31 @@ impl<'a> ProviderStore<'a> {
         {
             return Err("the provider name may use letters, digits, . _ -".into());
         }
-        let ptype = body.get("type").and_then(Value::as_str).unwrap_or("openai");
-        if !PROVIDER_TYPES.contains(&ptype) {
+        // an update is partial: a field the body leaves out keeps its value
+        let old = self.get(name);
+        if creating && old.is_some() {
+            return Err(format!("a provider named {name} exists"));
+        }
+        let ptype = body
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| old.as_ref().map(|p| p.ptype.clone()))
+            .unwrap_or_else(|| "openai".into());
+        if !PROVIDER_TYPES.contains(&ptype.as_str()) {
             return Err(format!("type must be one of {:?}", PROVIDER_TYPES));
         }
         let api_base = body
             .get("api_base")
             .and_then(Value::as_str)
-            .unwrap_or(if ptype == "claude" {
-                "https://api.anthropic.com"
-            } else {
-                "https://api.openai.com/v1"
+            .map(str::to_string)
+            .or_else(|| old.as_ref().map(|p| p.api_base.clone()))
+            .unwrap_or_else(|| {
+                if ptype == "claude" {
+                    "https://api.anthropic.com".into()
+                } else {
+                    "https://api.openai.com/v1".into()
+                }
             })
             .trim_end_matches('/')
             .to_string();
@@ -305,48 +348,60 @@ impl<'a> ProviderStore<'a> {
                     .filter_map(|m| m.as_str().map(str::to_string))
                     .collect()
             })
+            .or_else(|| old.as_ref().map(|p| p.models.clone()))
             .unwrap_or_default();
-        let default_model = body
-            .get("default_model")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if !default_model.is_empty() && !models.is_empty() && !models.contains(&default_model) {
-            return Err("the default model must be one of the provider's models".into());
-        }
-        let tools = body.get("tools").and_then(Value::as_bool).unwrap_or(true);
-        let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        let api_key_env = body
-            .get("api_key_env")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let (key_enc, hint) = match body.get("api_key").and_then(Value::as_str) {
-            Some(k) if !k.trim().is_empty() => {
-                let enc = seal(k.trim(), &format!("provider:{name}")).map_err(|e| e.to_string())?;
-                (Some(enc), key_hint(k.trim()))
+        let default_model = match body.get("default_model") {
+            Some(v) => {
+                let m = v.as_str().unwrap_or_default().to_string();
+                if !m.is_empty() && !models.is_empty() && !models.contains(&m) {
+                    return Err("the default model must be one of the provider's models".into());
+                }
+                m
             }
-            _ => (None, String::new()),
+            // a kept default that the new model list dropped is cleared
+            None => old
+                .as_ref()
+                .map(|p| p.default_model.clone())
+                .filter(|m| models.is_empty() || models.contains(m))
+                .unwrap_or_default(),
+        };
+        let tools = body
+            .get("tools")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| old.as_ref().map_or(true, |p| p.tools));
+        let enabled = body
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| old.as_ref().map_or(true, |p| p.enabled));
+        // A key belongs to the host it was entered for: pointing the provider
+        // somewhere else must not send it there.
+        let moved = old
+            .as_ref()
+            .is_some_and(|p| origin_of(&p.api_base) != origin_of(&api_base));
+        let api_key_env = match body.get("api_key_env") {
+            Some(v) => v.as_str().filter(|s| !s.is_empty()).map(str::to_string),
+            None => old
+                .as_ref()
+                .filter(|_| !moved)
+                .and_then(|p| p.api_key_env.clone()),
+        };
+        // api_key: absent keeps the stored key, "" removes it
+        let (key_enc, hint) = match body.get("api_key").and_then(Value::as_str).map(str::trim) {
+            Some("") => (None, String::new()),
+            Some(k) => {
+                let enc = seal(k, &format!("provider:{name}")).map_err(|e| e.to_string())?;
+                (Some(enc), key_hint(k))
+            }
+            None => match old.as_ref().filter(|_| !moved) {
+                Some(p) => (p.api_key_enc.clone(), p.key_hint.clone()),
+                None => (None, String::new()),
+            },
         };
         let conn = self.db.conn.lock();
-        let exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM providers WHERE name = ?1",
-                rusqlite::params![name],
-                |_| Ok(()),
-            )
-            .optional()
-            .unwrap_or(None)
-            .is_some();
-        if creating && exists {
-            return Err(format!("a provider named {name} exists"));
-        }
-        if exists {
-            // update field by field; keep the old key when none given
+        if old.is_some() {
             conn.execute(
                 "UPDATE providers SET type=?1, api_base=?2, models=?3, default_model=?4, api_key_env=?5, tools=?6, enabled=?7, \
-                 api_key_enc = CASE WHEN ?8 IS NOT NULL THEN ?8 ELSE api_key_enc END, \
-                 key_hint = CASE WHEN ?8 IS NOT NULL THEN ?9 ELSE key_hint END, updated_at=?10 WHERE name=?11",
+                 api_key_enc=?8, key_hint=?9, updated_at=?10 WHERE name=?11",
                 rusqlite::params![
                     ptype, api_base, serde_json::to_string(&models).unwrap(),
                     if default_model.is_empty() { None } else { Some(default_model.clone()) },
@@ -430,18 +485,19 @@ fn http_client() -> reqwest::blocking::Client {
 }
 
 fn post(provider: &Provider, path: &str, body: &Value) -> Result<String, String> {
-    let key = provider
-        .api_key()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("{} has no API key set", provider.name))?;
+    let key = provider.api_key().map_err(|e| e.to_string())?;
+    if key.is_none() && provider.needs_key() {
+        return Err(format!("{} has no API key set", provider.name));
+    }
     let url = format!("{}{path}", provider.api_base);
     let client = http_client();
     let mut req = client.post(&url).header("Content-Type", "application/json");
     if provider.ptype == "claude" {
-        req = req
-            .header("x-api-key", &key)
-            .header("anthropic-version", "2023-06-01");
-    } else {
+        req = req.header("anthropic-version", "2023-06-01");
+        if let Some(key) = &key {
+            req = req.header("x-api-key", key);
+        }
+    } else if let Some(key) = &key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
     let resp = req
@@ -618,38 +674,50 @@ pub fn stream_collect(
         )
     };
     let text = post(provider, path, &body)?;
-    // parse SSE frames
+    // parse SSE frames (`lines` copes with both LF and CRLF)
     let mut reply = String::new();
     let mut events: Vec<Value> = Vec::new();
-    for frame in text.split("\n\n") {
-        for line in frame.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            let delta = if provider.ptype == "claude" {
-                if v["type"] == "content_block_delta" {
-                    v["delta"]["text"].as_str().unwrap_or("").to_string()
-                } else {
-                    String::new()
-                }
-            } else {
-                v["choices"][0]["delta"]["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string()
-            };
-            if !delta.is_empty() {
-                reply.push_str(&delta);
-                events.push(json!({ "delta": delta }));
-            }
+    let mut finished = false;
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            finished = true;
+            continue;
         }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if v["type"] == "error" || !v["error"].is_null() {
+            let msg = v["error"]["message"]
+                .as_str()
+                .or_else(|| v["error"].as_str())
+                .unwrap_or("unknown error");
+            return Err(format!("the provider reported an error mid-reply: {msg}"));
+        }
+        let delta = if provider.ptype == "claude" {
+            finished |= v["type"] == "message_stop";
+            if v["type"] == "content_block_delta" {
+                v["delta"]["text"].as_str().unwrap_or("").to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            finished |= !v["choices"][0]["finish_reason"].is_null();
+            v["choices"][0]["delta"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        };
+        if !delta.is_empty() {
+            reply.push_str(&delta);
+            events.push(json!({ "delta": delta }));
+        }
+    }
+    if !finished {
+        return Err("the reply stream ended before the model finished".into());
     }
     events.push(json!({ "done": true, "reply": reply }));
     Ok((events, reply.clone()))
@@ -1061,10 +1129,11 @@ impl<'a> PromptStore<'a> {
     }
 
     pub fn update(&self, pid: &str, body: &Value) -> Result<Value, String> {
+        // a field the body leaves out (or blanks, for title and body) stays
         let conn = self.db.conn.lock();
         let n = conn
             .execute(
-                "UPDATE prompts SET title=?1, body=?2, description=?3, updated_at=?4 WHERE id=?5",
+                "UPDATE prompts SET title=COALESCE(?1, title), body=COALESCE(?2, body), description=COALESCE(?3, description), updated_at=?4 WHERE id=?5",
                 rusqlite::params![
                     body.get("title")
                         .and_then(Value::as_str)
@@ -1312,69 +1381,102 @@ mod tests {
 
 // ── tool-calling (for the agent, P13) ──────────────────────────────────────
 
-/// One assistant turn with tools available. Returns either text or a list of
-/// tool calls `[{name, arguments: Value}]`.
+/// One tool call, under the id the provider gave it.
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
+/// What the model answered in one tool-loop step.
+pub struct ToolTurn {
+    pub text: Option<String>,
+    pub calls: Vec<ToolCall>,
+    /// The reply hit the token limit, so its last call may be incomplete.
+    pub truncated: bool,
+    /// `(input, output)` tokens, when the provider reports them.
+    pub usage: Option<(u64, u64)>,
+    /// The assistant message to replay ahead of the tool results.
+    message: Value,
+}
+
+/// One assistant turn with tools available (none when `tools` is empty).
 pub fn complete_with_tools(
     provider: &Provider,
     system: &str,
-    msgs: &[Value], // full chat history incl. tool messages
+    msgs: &[Value], // chat history incl. tool messages, without the system one
     tools: &[Value],
     max_tokens: u32,
     model: Option<&str>,
-) -> Result<(Option<String>, Vec<(String, Value)>), String> {
+) -> Result<ToolTurn, String> {
     let model = resolved_model(provider, model)?;
-    let (path, mut body) = if provider.ptype == "claude" {
+    let claude = provider.ptype == "claude";
+    let (path, mut body) = if claude {
         (
             "/v1/messages",
-            json!({
-                "model": model,
-                "system": system,
-                "max_tokens": max_tokens,
-                "messages": msgs,
-                "tools": tools.iter().map(|t| json!({
-                    "name": t["function"]["name"],
-                    "description": t["function"]["description"],
-                    "input_schema": t["function"]["parameters"],
-                })).collect::<Vec<_>>(),
-            }),
+            json!({ "model": model, "system": system, "max_tokens": max_tokens, "messages": msgs }),
         )
     } else {
+        let messages: Vec<Value> = std::iter::once(json!({ "role": "system", "content": system }))
+            .chain(msgs.iter().cloned())
+            .collect();
         (
             "/chat/completions",
-            json!({
-                "model": model,
-                "messages": msgs,
-                "max_tokens": max_tokens,
-                "tools": tools,
-            }),
+            json!({ "model": model, "messages": messages, "max_tokens": max_tokens }),
         )
     };
-    let _ = &mut body;
+    if !tools.is_empty() {
+        body["tools"] = if claude {
+            tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t["function"]["name"],
+                        "description": t["function"]["description"],
+                        "input_schema": t["function"]["parameters"],
+                    })
+                })
+                .collect()
+        } else {
+            Value::Array(tools.to_vec())
+        };
+    }
     let text = post(provider, path, &body)?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("bad JSON: {e}"))?;
-    if provider.ptype == "claude" {
+    // ids must stay unique across steps even when a server sends none
+    let id_or = |id: &Value, i: usize| {
+        id.as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("call_{}_{i}", msgs.len()))
+    };
+    let usage = |input: &str, output: &str| {
+        Some((v["usage"][input].as_u64()?, v["usage"][output].as_u64()?))
+    };
+    if claude {
         let mut out_text = String::new();
         let mut calls = Vec::new();
-        if let Some(parts) = v["content"].as_array() {
-            for p in parts {
-                if p["type"] == "text" {
-                    out_text.push_str(p["text"].as_str().unwrap_or(""));
-                } else if p["type"] == "tool_use" {
-                    calls.push((
-                        p["name"].as_str().unwrap_or("").to_string(),
-                        p["input"].clone(),
-                    ));
-                }
+        let mut content = v["content"].as_array().cloned().unwrap_or_default();
+        for (i, p) in content.iter_mut().enumerate() {
+            if p["type"] == "text" {
+                out_text.push_str(p["text"].as_str().unwrap_or(""));
+            } else if p["type"] == "tool_use" {
+                let id = id_or(&p["id"], i);
+                p["id"] = Value::String(id.clone());
+                calls.push(ToolCall {
+                    id,
+                    name: p["name"].as_str().unwrap_or("").to_string(),
+                    args: p["input"].clone(),
+                });
             }
         }
-        Ok((
-            if out_text.is_empty() {
-                None
-            } else {
-                Some(out_text)
-            },
+        Ok(ToolTurn {
+            text: Some(out_text).filter(|t| !t.is_empty()),
             calls,
-        ))
+            truncated: v["stop_reason"] == "max_tokens",
+            usage: usage("input_tokens", "output_tokens"),
+            message: json!({ "role": "assistant", "content": content }),
+        })
     } else {
         let msg = &v["choices"][0]["message"];
         let text = msg["content"]
@@ -1382,63 +1484,201 @@ pub fn complete_with_tools(
             .map(str::to_string)
             .filter(|t| !t.is_empty());
         let mut calls = Vec::new();
-        if let Some(tcs) = msg["tool_calls"].as_array() {
-            for tc in tcs {
-                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
-                let args = tc["function"]["arguments"]
-                    .as_str()
-                    .and_then(|a| serde_json::from_str(a).ok())
-                    .unwrap_or(Value::Null);
-                calls.push((name, args));
-            }
+        let mut replay = Vec::new();
+        for (i, tc) in msg["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let id = id_or(&tc["id"], i);
+            let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+            // a JSON string per the spec; some local servers send the object
+            let args = match &tc["function"]["arguments"] {
+                Value::String(a) => serde_json::from_str(a).unwrap_or(Value::Null),
+                other => other.clone(),
+            };
+            let sent = if args.is_object() {
+                args.to_string()
+            } else {
+                "{}".to_string()
+            };
+            replay.push(json!({
+                "id": id, "type": "function",
+                "function": { "name": name, "arguments": sent },
+            }));
+            calls.push(ToolCall { id, name, args });
         }
-        Ok((text, calls))
+        Ok(ToolTurn {
+            message: json!({ "role": "assistant", "content": msg["content"], "tool_calls": replay }),
+            text,
+            calls,
+            truncated: v["choices"][0]["finish_reason"] == "length",
+            usage: usage("prompt_tokens", "completion_tokens"),
+        })
     }
 }
 
-/// Append an assistant tool-call message + the tool result to the history.
-pub fn push_tool_exchange(msgs: &mut Vec<Value>, calls: &[(String, Value)], results: &[String]) {
-    if calls.is_empty() {
-        return;
-    }
-    // one assistant message with all calls, then one tool result per call
-    msgs.push(json!({
-        "role": "assistant",
-        "content": Value::Null,
-        "tool_calls": calls.iter().enumerate().map(|(i, (name, args))| json!({
-            "id": format!("call_{i}"),
-            "type": "function",
-            "function": { "name": name, "arguments": args.to_string() },
-        })).collect::<Vec<_>>(),
-    }));
-    for (i, r) in results.iter().enumerate() {
-        msgs.push(json!({
-            "role": "tool",
-            "tool_call_id": format!("call_{i}"),
-            "content": r,
-        }));
-    }
-}
-
-/// The Claude form of the same exchange.
-pub fn push_tool_exchange_claude(
+/// Append the assistant's tool-call message and the results to the history.
+pub fn push_tool_exchange(
     msgs: &mut Vec<Value>,
-    calls: &[(String, Value)],
+    provider: &Provider,
+    turn: &ToolTurn,
     results: &[String],
 ) {
-    if calls.is_empty() {
+    if turn.calls.is_empty() {
         return;
     }
-    msgs.push(json!({
-        "role": "assistant",
-        "content": calls.iter().enumerate().map(|(i, (name, args))| json!({
-            "type": "tool_use", "id": format!("toolu_{i}"), "name": name, "input": args,
-        })).collect::<Vec<_>>(),
-    }));
-    for (i, r) in results.iter().enumerate() {
+    msgs.push(turn.message.clone());
+    let answered = turn.calls.iter().zip(results);
+    if provider.ptype == "claude" {
+        // every result of one step goes in a single user message
         msgs.push(json!({
             "role": "user",
-            "content": [{ "type": "tool_result", "tool_use_id": format!("toolu_{i}"), "content": r }],
+            "content": answered
+                .map(|(c, r)| json!({ "type": "tool_result", "tool_use_id": c.id, "content": r }))
+                .collect::<Vec<_>>(),
         }));
+    } else {
+        msgs.extend(
+            answered.map(|(c, r)| json!({ "role": "tool", "tool_call_id": c.id, "content": r })),
+        );
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    fn store_with(db: &crate::db::Database, ptype: &str, api_base: &str) {
+        let body = json!({
+            "type": ptype, "api_base": api_base, "models": ["m1"], "default_model": "m1",
+            "api_key": "sk-test-0123456789", "api_key_env": "TW_TEST_UNSET_KEY", "tools": false,
+        });
+        ProviderStore { db }.upsert("p", &body, true).unwrap();
+    }
+
+    #[test]
+    fn partial_update_keeps_fields_and_empty_key_clears_it() {
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = crate::db::Database::open_memory();
+        store_with(&db, "claude", "https://api.anthropic.com");
+        let store = ProviderStore { db: &db };
+        // the settings dialog's "Remove stored key"
+        let p = store.upsert("p", &json!({ "api_key": "" }), false).unwrap();
+        assert!(p.api_key_enc.is_none() && p.key_hint.is_empty());
+        assert_eq!(p.ptype, "claude");
+        assert_eq!(p.api_base, "https://api.anthropic.com");
+        assert_eq!(p.default_model, "m1");
+        assert_eq!(p.api_key_env.as_deref(), Some("TW_TEST_UNSET_KEY"));
+        assert!(!p.tools);
+    }
+
+    #[test]
+    fn a_key_never_follows_the_provider_to_another_host() {
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = crate::db::Database::open_memory();
+        store_with(&db, "openai", "https://api.deepseek.com");
+        let store = ProviderStore { db: &db };
+        let same = json!({ "api_base": "https://api.deepseek.com/v1" });
+        assert!(store
+            .upsert("p", &same, false)
+            .unwrap()
+            .api_key_enc
+            .is_some());
+        let moved = json!({ "api_base": "http://elsewhere.invalid/v1" });
+        let p = store.upsert("p", &moved, false).unwrap();
+        assert!(p.api_key_enc.is_none() && p.api_key_env.is_none());
+        // a key given with the move is kept
+        let both =
+            json!({ "api_base": "https://api.openai.com/v1", "api_key": "sk-new-0123456789" });
+        assert!(store
+            .upsert("p", &both, false)
+            .unwrap()
+            .api_key_enc
+            .is_some());
+    }
+
+    #[test]
+    fn keyless_only_for_self_hosted_servers() {
+        let db = crate::db::Database::open_memory();
+        let store = ProviderStore { db: &db };
+        let local = store
+            .upsert(
+                "ollama",
+                &json!({ "api_base": "http://localhost:11434/v1" }),
+                true,
+            )
+            .unwrap();
+        assert!(!local.needs_key());
+        assert_eq!(local.public()["has_key"], true);
+        let hosted = store.upsert("openai", &json!({}), true).unwrap();
+        assert!(hosted.needs_key());
+        assert_eq!(hosted.public()["has_key"], false);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn stream(ptype: &str, sse: &'static str) -> Result<String, String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 8192]);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+        });
+        let db = crate::db::Database::open_memory();
+        let body = json!({ "type": ptype, "api_base": api_base, "models": ["m"] });
+        let p = ProviderStore { db: &db }.upsert("p", &body, true).unwrap();
+        stream_collect(&p, "s", &[], 16, None).map(|(_, reply)| reply)
+    }
+
+    #[test]
+    fn errors_and_cut_streams_are_not_replies() {
+        let part = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n";
+        assert!(stream("openai", part).is_err());
+        let failed = "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Half\"}}\n\n\
+                      event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
+        assert!(stream("claude", failed).unwrap_err().contains("overloaded"));
+        let whole =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n";
+        assert_eq!(stream("openai", whole).unwrap(), "hi");
+    }
+}
+
+#[cfg(test)]
+mod partial_update_tests {
+    use super::*;
+
+    #[test]
+    fn saved_prompts_and_skills_keep_what_a_patch_leaves_out() {
+        let db = crate::db::Database::open_memory();
+        let prompts = PromptStore { db: &db };
+        let made = prompts
+            .create(&json!({ "title": "t", "body": "text", "description": "d" }))
+            .unwrap();
+        let id = made["id"].as_str().unwrap();
+        prompts.update(id, &json!({ "title": "u" })).unwrap();
+        prompts.update(id, &json!({ "body": " " })).unwrap();
+        let p = &prompts.list()[0];
+        assert_eq!(
+            [&p["title"], &p["body"], &p["description"]],
+            ["u", "text", "d"]
+        );
+
+        let skills = SkillStore { db: &db };
+        skills
+            .create(&json!({ "name": "s", "prompt": "do it", "mode": "chat" }))
+            .unwrap();
+        let s = skills.update("s", &json!({ "title": "T" })).unwrap();
+        assert_eq!([&s["prompt"], &s["mode"]], ["do it", "chat"]);
     }
 }

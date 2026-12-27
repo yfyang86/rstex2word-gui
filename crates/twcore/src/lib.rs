@@ -28,6 +28,7 @@ pub mod pathenv;
 pub mod preview;
 pub mod projects;
 pub mod router;
+pub mod safepath;
 pub mod service;
 pub mod snapshot;
 pub mod sourcemap;
@@ -129,8 +130,9 @@ pub struct IpcResult {
     pub data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// a message, or a structured body (a duplicate entry's matches)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    pub detail: Option<Value>,
 }
 
 impl IpcResult {
@@ -139,14 +141,25 @@ impl IpcResult {
             ok: false,
             data: None,
             status: Some(e.status),
-            detail: Some(e.detail.clone()),
+            detail: Some(Value::String(e.detail.clone())),
         }
     }
 }
 
 /// Convenience wrapper for the Tauri command.
 pub fn ipc_call(app: &App, method: &str, path: &str, body: Value) -> IpcResult {
-    match dispatch(app, method, path, body) {
+    ipc_result(dispatch(app, method, path, body))
+}
+
+fn ipc_result(result: Result<Out, ApiError>) -> IpcResult {
+    match result {
+        // an error reply with a JSON body fails here as it does over HTTP
+        Ok(Out::Json(v, status)) if status >= 400 => IpcResult {
+            ok: false,
+            data: None,
+            status: Some(status),
+            detail: v.get("detail").cloned(),
+        },
         Ok(out) => {
             let data = match out {
                 Out::Json(v, _) => v,
@@ -172,5 +185,20 @@ pub fn ipc_call(app: &App, method: &str, path: &str, body: Value) -> IpcResult {
             }
         }
         Err(e) => IpcResult::err(&e),
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn an_error_status_is_not_a_success() {
+        let body = serde_json::json!({ "detail": { "message": "duplicate entry" } });
+        let r = ipc_result(Ok(Out::Json(body, 409)));
+        assert!(!r.ok);
+        assert_eq!(r.status, Some(409));
+        assert_eq!(r.detail.unwrap()["message"], "duplicate entry");
+        assert!(ipc_result(Ok(Out::Json(Value::Null, 204))).ok);
     }
 }

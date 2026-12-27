@@ -97,11 +97,12 @@ impl Sessions {
         }
     }
 
-    /// Resolve a session from the request token, falling back to the
-    /// process session; re-checks the account still exists and is enabled.
+    /// Resolve a session from the request token, or without one the process
+    /// session (an unknown token is nobody, never the process session);
+    /// re-checks the account still exists and is enabled.
     pub fn resolve(&self, db: &Database, token: Option<&str>) -> Option<Session> {
-        let username = match token.and_then(|t| self.tokens.get(t)) {
-            Some(u) => u.clone(),
+        let username = match token {
+            Some(t) => self.tokens.get(t)?.clone(),
             None => self.current.as_ref().map(|s| s.username.clone())?,
         };
         UserStore { db: db_arc(db) }
@@ -315,14 +316,15 @@ impl UserStore {
 
     /// Delete a user. `projects_to`: "transfer" moves their projects to
     /// `beneficiary`, "delete" removes them. The last admin cannot be
-    /// deleted; nobody can delete themselves.
+    /// deleted; nobody can delete themselves. Returns the ids of the removed
+    /// projects, which the caller must drop from the working set.
     pub fn delete(
         &self,
         username: &str,
         actor: &str,
         projects_to: &str,
         beneficiary: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         if username == actor {
             return Err("you cannot delete your own account".into());
         }
@@ -334,8 +336,17 @@ impl UserStore {
         {
             return Err("the last admin cannot be deleted".into());
         }
+        let mut removed: Vec<String> = Vec::new();
         match projects_to {
             "delete" => {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM projects WHERE owner_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                removed = stmt
+                    .query_map(params![username], |r| r.get(0))
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|r| r.ok())
+                    .collect();
                 let _ = conn.execute(
                     "DELETE FROM projects WHERE owner_id = ?1",
                     params![username],
@@ -354,7 +365,7 @@ impl UserStore {
         if n == 0 {
             return Err("unknown user".into());
         }
-        Ok(())
+        Ok(removed)
     }
 }
 

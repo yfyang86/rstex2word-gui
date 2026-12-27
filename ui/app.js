@@ -13,7 +13,9 @@ The mass-energy relation is $E=mc^2$.
 `;
 
 const $ = (s) => document.querySelector(s);
-const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+// Safe in text and in quoted attributes alike: file names, LaTeX source and
+// model output all end up in both.
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const codeify = (s) => esc(s).replace(/(\\[A-Za-z@]+|\$[^$]*\$)/g, "<code>$1</code>");
 
 // ── Lightweight syntax highlighting (overlay behind the textarea) ──
@@ -688,7 +690,8 @@ const state = {
   project: null,   // detail object {id, name, main_path, files: [...]}
   files: [],       // file metas [{path, is_binary, size, content?}]
   activeFile: null,
-  dirty: false,
+  dirty: false,        // the open file has edits the server doesn't have
+  unsaved: new Set(),  // every path with such edits
   contents: {},
   baseHash: {},  // per-file hash of the version we last saw (conflict base)    // path -> in-memory content (may differ from server until saved)
   rtab: "report",  // report | structure | assistant | versions
@@ -760,7 +763,7 @@ async function api(method, path, body) {
 document.addEventListener("DOMContentLoaded", () => {
   $("#login-form").addEventListener("submit", doLogin);
   $("#btn-guest").addEventListener("click", doGuestLogin);
-  $("#btn-logout").addEventListener("click", logout);
+  $("#btn-logout").addEventListener("click", async () => { if (await leaveProject()) logout(); });
   $("#btn-memory").addEventListener("click", openMemory);
   $("#btn-about").addEventListener("click", openAbout);
   $("#about-close").addEventListener("click", () => $("#about-modal").hidden = true);
@@ -808,9 +811,21 @@ document.addEventListener("DOMContentLoaded", () => {
     state.contents[state.activeFile] = $("#source").value;
     updateHighlight();
     setDirty(true);
+    scheduleAutosave();
     markPreviewStale();
     edOnInput(e);
   });
+  // leaving the window saves at once; closing a browser tab also warns
+  window.addEventListener("blur", () => { if (state.unsaved.size) autosave(); });
+  window.addEventListener("beforeunload", (e) => {
+    if (!state.unsaved.size) return;
+    autosave();
+    e.preventDefault();
+    e.returnValue = "";
+  });
+  // a plain link to /api/… goes nowhere in the desktop shell: bridge.js saves
+  // [download] links through the file dialog instead
+  if (window.TW && TW.tauri) $("#cov-engine").setAttribute("download", "coverage.html");
   $("#source").addEventListener("keydown", edKeydown);
   $("#source").addEventListener("compositionstart", edAcClose);
   $("#source").addEventListener("compositionend", () => edOnInput());
@@ -984,7 +999,11 @@ async function doGuestLogin() {
 // out, so the next person on this browser (often another guest) doesn't see it.
 const CONTENT_KEYS = ["tw_tablegen", "tw_ac_mru"];
 
-function logout() {
+async function logout() {
+  // drops the HttpOnly session cookie too, which only the server can do
+  try { await TW.call("POST", "/api/auth/logout"); } catch { /* already signed out */ }
+  openSeq++;
+  dropUnsaved();
   state.token = null;
   state.user = null;
   state.project = null;
@@ -1025,6 +1044,8 @@ function setScreen(name) {
 
 // ── Coverage dashboard ──────────────────────────────────
 async function showCoverage() {
+  openSeq++;
+  await autosave();   // the dashboard converts what is saved
   setCrumb("Coverage");
   setScreen("coverage");
   $("#cov-aggregate").innerHTML = "";
@@ -1085,7 +1106,30 @@ function renderCoverage(data) {
     </table>`;
 }
 
+// Only the newest navigation may finish: a slow open must not replace a later
+// one (or pull the user back after they went home).
+let openSeq = 0;
+
+// Before the project's buffers are dropped. False = stay here.
+async function leaveProject() {
+  if (!state.project || !state.unsaved.size) return true;
+  let why = "";
+  try {
+    if (await flushSaves()) return true;
+  } catch (e) { why = ` (${e.message})`; }
+  return confirm(`Some changes could not be saved${why}. Leave anyway and discard them?`);
+}
+
+function dropUnsaved() {
+  clearTimeout(autosaveTimer);
+  state.unsaved.clear();
+  state.dirty = false;
+}
+
 async function showProjects() {
+  const seq = ++openSeq;
+  if (!(await leaveProject()) || seq !== openSeq) return;
+  dropUnsaved();
   state.project = null;
   setCrumb();
   setScreen("projects");
@@ -1279,7 +1323,13 @@ async function importArxiv() {
 
 // ── Workspace ───────────────────────────────────────────
 async function openProject(id) {
+  const seq = ++openSeq;
+  if (!(await leaveProject()) || seq !== openSeq) return;
   const p = await api("GET", `/api/projects/${id}`);
+  if (seq !== openSeq) return;
+  // typed while the project was loading
+  if (!(await leaveProject()) || seq !== openSeq) return;
+  dropUnsaved();
   state.project = p;
   state.files = p.files.slice();
   state.collapsed = new Set();
@@ -1380,7 +1430,7 @@ function renderTree(container, node, depth) {
 function fileRow(f, depth) {
   const path = f.path;
   const row = document.createElement("div");
-  row.className = "file-row" + (path === state.activeFile ? " active" + (state.dirty ? " dirty" : "") : "");
+  row.className = "file-row" + (path === state.activeFile ? " active" : "") + (state.unsaved.has(path) ? " dirty" : "");
   row.style.paddingLeft = (8 + depth * 14 + 18) + "px";  // align icon under folder icon
   const isMain = path === renderMain();
   const kind = FileIcons.kindOf(path);
@@ -1411,10 +1461,14 @@ async function renameFile(path) {
   if (fileMeta(np)) { alert("A file with that path already exists."); return; }
   const content = state.contents[path] ?? "";
   try {
-    await api("PUT", `/api/projects/${state.project.id}/files/${np}`, { content });
-    await api("DELETE", `/api/projects/${state.project.id}/files/${path}`);
+    await saveQueue;   // a save still in flight would recreate the old path
+    await api("PUT", fileUrl(np), { content });
+    await api("DELETE", fileUrl(path));
   } catch (e) { alert("Rename failed: " + e.message); return; }
-  state.contents[np] = content; delete state.contents[path];
+  const latest = state.contents[path] ?? content;
+  state.contents[np] = latest; delete state.contents[path];
+  state.unsaved.delete(path);
+  if (latest !== content) { state.unsaved.add(np); scheduleAutosave(); }
   const m = fileMeta(path); if (m) m.path = np;
   if (state.project.main_path === path) {
     try { await api("PATCH", `/api/projects/${state.project.id}`, { main_path: np }); } catch {}
@@ -1424,7 +1478,7 @@ async function renameFile(path) {
   if (state.rootFile === path) state.rootFile = np;
   markPreviewStale();
   renderFiles();
-  if (state.activeFile === np) setEditorTab(np);
+  if (state.activeFile === np) { setEditorTab(np); setDirty(state.unsaved.has(np)); }
 }
 
 async function openFile(path, opts) {
@@ -1441,7 +1495,7 @@ async function openFile(path, opts) {
   state.activeFile = path;
   setEditorTab(path);
   $("#btn-import-tex").hidden = langFor(path) !== "md";  // Markdown → "Import to TeX"
-  setDirty(false);
+  setDirty(state.unsaved.has(path));
   if (isBinary(path)) {
     showAsset(path);
     document.dispatchEvent(new CustomEvent("tw:source"));
@@ -1461,16 +1515,27 @@ async function openFile(path, opts) {
   if (state.previewVisible && state.rootFile !== prevRoot) requestPreview("full");
 }
 
-function showAsset(path) {
+async function showAsset(path) {
   $("#code-wrap").hidden = true;
   $("#btn-save").style.display = "none";
   const view = $("#asset-view");
   view.hidden = false;
-  const url = withToken(`/api/projects/${state.project.id}/files/${path.split("/").map(encodeURIComponent).join("/")}/raw`);
+  const url = withToken(`${fileUrl(path)}/raw`);
+  // the desktop webview has no server behind relative URLs: images are read
+  // over IPC, and [download] links go through bridge.js's save dialog
   if (/\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(path)) {
-    view.innerHTML = `<img src="${esc(url)}" alt="${esc(path)}">`;
+    view.innerHTML = `<img alt="${esc(path)}">`;
+    const img = view.querySelector("img");
+    if (!TW.tauri) { img.src = url; return; }
+    try {
+      const r = await api("GET", url);
+      img.src = `data:${r.mime};base64,${r.data_b64}`;
+    } catch (e) { img.alt = `${path}: ${e.message}`; }
   } else {
-    view.innerHTML = `<div class="muted"><b>${esc(path)}</b><br>binary file (${fmtSize(fileMeta(path))}) — not previewable here.<br><a href="${esc(url)}" target="_blank" rel="noopener">Open / download</a></div>`;
+    const link = TW.tauri
+      ? `<a href="${esc(url)}" download="${esc(path.split("/").pop())}">Save a copy</a>`
+      : `<a href="${esc(url)}" target="_blank" rel="noopener">Open / download</a>`;
+    view.innerHTML = `<div class="muted"><b>${esc(path)}</b><br>binary file (${fmtSize(fileMeta(path))}) — not previewable here.<br>${link}</div>`;
   }
 }
 
@@ -1479,87 +1544,222 @@ function fmtSize(meta) {
   return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 }
 
-async function saveActive(showFeedback) {
-  if (!state.activeFile || isBinary(state.activeFile)) return;
-  const path = state.activeFile;
+function fileUrl(path, pid) {
+  return `/api/projects/${pid || state.project.id}/files/${SaveSync.encodePath(path)}`;
+}
+
+const AUTOSAVE_MS = 1500;
+let autosaveTimer = 0;
+// Saves run one after another, so two never race on the same base hash.
+let saveQueue = Promise.resolve();
+
+function queueSave(path, opts) {
+  const pid = state.project && state.project.id;
+  const run = saveQueue.then(() => pushFile(pid, path, opts || {}));
+  saveQueue = run.catch(() => {});
+  return run;
+}
+
+function scheduleAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(autosave, AUTOSAVE_MS);
+}
+
+// Background save: a conflict is not popped up in the middle of typing; the
+// file stays marked unsaved until the next save or leaving the project.
+function autosave() {
+  return flushSaves({ background: true }).catch((e) => console.warn("autosave", e));
+}
+
+// Save every file with unsaved edits. Resolves false if some are still unsaved.
+async function flushSaves(opts) {
+  clearTimeout(autosaveTimer);
+  await saveQueue;
+  for (const path of [...state.unsaved]) {
+    await queueSave(path, { ...opts, onlyUnsaved: true });
+  }
+  return state.unsaved.size === 0;
+}
+
+function saveActive(showFeedback) {
+  if (!state.activeFile || isBinary(state.activeFile)) return Promise.resolve();
+  return queueSave(state.activeFile, { explicit: !!showFeedback });
+}
+
+// Run a server operation that rewrites project files (and the reload after it)
+// with saves held back, so an autosave can't be overwritten by it or undo it.
+function holdSaves(fn) {
+  const run = saveQueue.then(fn);
+  saveQueue = run.catch(() => {});
+  return run;
+}
+
+// The server rewrote files (git pull / checkout): take its copy. Edits typed
+// meanwhile stay, on their old base, so the next save merges them or asks.
+// Runs inside holdSaves, so nothing here may await a save.
+async function reloadProjectFiles() {
+  const pid = state.project.id;
+  const p = await api("GET", `/api/projects/${pid}`);
+  if (!state.project || state.project.id !== pid) return;
+  const contents = {}, baseHash = {};
+  for (const f of p.files) {
+    const mine = !f.is_binary && state.unsaved.has(f.path);
+    if (!f.is_binary) contents[f.path] = mine ? state.contents[f.path] : f.content || "";
+    const hash = mine ? state.baseHash[f.path] : f.hash;
+    if (hash) baseHash[f.path] = hash;
+  }
+  for (const path of [...state.unsaved]) if (!(path in contents)) state.unsaved.delete(path);
+  state.project = p;
+  state.files = p.files.slice();
+  state.contents = contents;
+  state.baseHash = baseHash;
+  const has = (path) => p.files.some((f) => f.path === path);
+  if (!has(state.rootFile)) state.rootFile = p.main_path;
+  let path = state.activeFile;
+  if (!has(path)) {
+    state.activeFile = null;
+    state.dirty = false;
+    path = has(p.main_path) ? p.main_path : p.files[0] && p.files[0].path;
+  }
+  const ta = $("#source");
+  const caret = ta.selectionStart, top = ta.scrollTop, same = path === state.activeFile;
+  openFile(path);   // no await: nothing to save when the path is unchanged or gone
+  if (same) { ta.setSelectionRange(caret, caret); ta.scrollTop = top; syncHighlightScroll(); }
+  refreshCompletionIndex(true);
+  markPreviewStale();
+  const cited = p.files.find((f) => /\.(bib|tex|ltx)$/i.test(f.path));
+  if (cited) document.dispatchEvent(new CustomEvent("tw:saved", { detail: { path: cited.path } }));
+}
+
+// Put new text into the editor without throwing the caret to the end.
+function replaceEditorText(text) {
+  const ta = $("#source");
+  const { from, to, text: ins } = SaveSync.span(ta.value, text);
+  const move = (p) => (p <= from ? p : p >= to ? p + ins.length - (to - from) : from + ins.length);
+  const start = move(ta.selectionStart), end = move(ta.selectionEnd), top = ta.scrollTop;
+  ta.value = text;
+  ta.setSelectionRange(start, end);
+  updateHighlight();
+  ta.scrollTop = top; syncHighlightScroll();
+}
+
+function markSaved(path, saved) {
+  if (saved) state.unsaved.delete(path); else state.unsaved.add(path);
+  if (path === state.activeFile) setDirty(!saved);
+  else renderFiles();
+}
+
+// Write one file's editor copy. Resolves true when nothing is left unsaved.
+async function pushFile(pid, path, { explicit, background, onlyUnsaved }) {
+  if (!state.project || state.project.id !== pid) return true;
+  if (onlyUnsaved && !state.unsaved.has(path)) return true;
+  if (isBinary(path) || state.contents[path] === undefined) return true;
   // `snapshot` marks an explicit save (⌘S / Save button): the backend flushes
   // the working set and records a version checkpoint. `base_hash` is the
   // version we last saw — the server merges a stale save or asks (409).
+  const sent = state.contents[path];
   let res;
   try {
-    res = await api("PUT", `/api/projects/${state.project.id}/files/${path}`, {
-      content: state.contents[path],
-      snapshot: !!showFeedback,
+    res = await api("PUT", fileUrl(path, pid), {
+      content: sent,
+      snapshot: !!explicit,
       base_hash: state.baseHash[path] || null,
     });
   } catch (e) {
-    if (e && e.status === 409) return conflictChooser(path, e.message, !!showFeedback);
-    throw e;
+    if (!e || e.status !== 409) throw e;
+    if (!background) return conflictChooser(path, e.message, !!explicit);
+    flash($("#btn-save"), "Conflict");
+    return false;
   }
-  if (res && res.hash) state.baseHash[path] = res.hash;
+  const now = state.contents[path];
+  if (!state.project || state.project.id !== pid || now === undefined) return true;
+  let saved = now === sent;
   if (res && res.merged) {
-    // the server three-way-merged our edit with the library's: adopt it
-    state.contents[path] = res.content;
-    if (state.activeFile === path) {
-      $("#source").value = res.content;
-      updateHighlight();
+    // the server three-way-merged our edit with the library's: adopt it,
+    // keeping whatever was typed while the request was in flight
+    const next = SaveSync.rebase(sent, now, res.content);
+    if (next === null) {
+      // the typing overlaps the merge: keep the old base so the next save
+      // merges again (or asks)
+      saved = false;
+    } else {
+      state.contents[path] = next;
+      if (path === state.activeFile) replaceEditorText(next);
+      if (res.hash) state.baseHash[path] = res.hash;
+      saved = next === res.content;
+      flash($("#btn-save"), "Merged");
     }
-    flash($("#btn-save"), "Merged");
+  } else if (res && res.hash) {
+    state.baseHash[path] = res.hash;
   }
-  setDirty(false);
-  if (showFeedback && !(res && res.merged)) flash($("#btn-save"), "Saved");
+  markSaved(path, saved);
+  if (!saved) scheduleAutosave();
+  if (explicit && !(res && res.merged)) flash($("#btn-save"), "Saved");
   document.dispatchEvent(new CustomEvent("tw:saved", { detail: { path } }));
+  return saved;
 }
 
 // S2 conflict resolution: the library changed under us and no auto-merge was
 // possible — offer keep-mine / use-library with a line diff of the two.
+// Resolves true once the file and the editor agree again.
 async function conflictChooser(path, message, wasExplicit) {
-  let theirs = "";
+  const url = `${fileUrl(path)}/raw`;
+  let theirs;
   try {
-    if (window.__TAURI_INTERNALS__) {
-      const r = await api("GET", `/api/projects/${state.project.id}/files/${path}/raw`);
-      if (r && r.data_b64) theirs = atob(r.data_b64.replace(/\s/g, ""));
+    if (TW.tauri) {
+      const r = await api("GET", url);
+      theirs = SaveSync.decodeBase64Utf8(r.data_b64);
     } else {
-      theirs = await fetch(`/api/projects/${state.project.id}/files/${path}/raw`).then(r => r.text());
+      const r = await fetch(url, { headers: authHeaders() });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      theirs = await r.text();
     }
-  } catch { /* show the chooser without the library copy */ }
-  const mine = state.contents[path] ?? "";
+  } catch (e) {
+    // without the library copy "Use library" would write an empty file
+    alert(`${path} changed in the library, but that copy could not be loaded (${e.message}). Your edits are still unsaved.`);
+    return false;
+  }
   const modal = $("#conflict-modal");
   $("#conflict-title").textContent = path;
   $("#conflict-msg").textContent = message || "This file changed in the library since you opened it.";
-  const d = asDiffRows(theirs, mine);
+  const d = asDiffRows(theirs, state.contents[path] ?? "");
   $("#conflict-diff").innerHTML =
     `<div class="dl-wrap">${d.html}</div>` +
     `<p class="login-sub" style="margin:6px 0 0">${d.add} added · ${d.del} removed in your version</p>`;
   modal.hidden = false;
   const done = new Promise((resolve) => {
-    $("#conflict-mine").onclick = async () => {
+    const put = async (body) => {
       modal.hidden = true;
-      const res = await api("PUT", `/api/projects/${state.project.id}/files/${path}`,
-        { content: mine, force: true, snapshot: wasExplicit });
-      if (res && res.hash) state.baseHash[path] = res.hash;
-      setDirty(false);
+      try {
+        const res = await api("PUT", fileUrl(path), body);
+        if (res && res.hash) state.baseHash[path] = res.hash;
+        return true;
+      } catch (e) {
+        alert("Save failed: " + e.message);
+        resolve(false);
+        return false;
+      }
+    };
+    $("#conflict-mine").onclick = async () => {
+      const mine = state.contents[path] ?? "";
+      if (!(await put({ content: mine, force: true, snapshot: wasExplicit }))) return;
+      markSaved(path, state.contents[path] === mine);
       if (wasExplicit) flash($("#btn-save"), "Saved");
-      resolve("mine");
+      resolve(true);
     };
     $("#conflict-theirs").onclick = async () => {
-      modal.hidden = true;
+      if (!(await put({ content: theirs, force: true }))) return;
       state.contents[path] = theirs;
-      if (state.activeFile === path) {
-        $("#source").value = theirs;
-        updateHighlight();
-      }
-      const res = await api("PUT", `/api/projects/${state.project.id}/files/${path}`,
-        { content: theirs, force: true });
-      if (res && res.hash) state.baseHash[path] = res.hash;
-      setDirty(false);
+      if (state.activeFile === path) replaceEditorText(theirs);
+      markSaved(path, true);
       requestPreview("full");
-      resolve("theirs");
+      resolve(true);
     };
-    $("#conflict-cancel").onclick = () => { modal.hidden = true; resolve("cancel"); };
+    $("#conflict-cancel").onclick = () => { modal.hidden = true; resolve(false); };
   });
-  await done;
-  document.dispatchEvent(new CustomEvent("tw:saved", { detail: { path } }));
+  const saved = await done;
+  if (saved) document.dispatchEvent(new CustomEvent("tw:saved", { detail: { path } }));
+  return saved;
 }
 
 // A .tex path for a .md file, deduped against existing files (-1, -2, …).
@@ -1586,7 +1786,7 @@ async function importMarkdownFile() {
     ({ latex } = await api("POST", "/api/markdown/to-tex", { markdown, title }));
   } catch (e) { alert("Conversion failed: " + e.message); return; }
   try {
-    await api("PUT", `/api/projects/${state.project.id}/files/${target}`, { content: latex });
+    await api("PUT", fileUrl(target), { content: latex });
   } catch (e) { alert("Could not create the file: " + e.message); return; }
   state.contents[target] = latex;
   state.files.push({ path: target, is_binary: false, size: latex.length });
@@ -1599,7 +1799,7 @@ async function addFile(prefill) {
                            typeof prefill === "string" ? prefill : "");
   if (!path) return;
   if (fileMeta(path)) return openFile(path);
-  await api("PUT", `/api/projects/${state.project.id}/files/${path}`, { content: "" });
+  await api("PUT", fileUrl(path), { content: "" });
   state.contents[path] = "";
   state.files.push({ path, is_binary: false, size: 0 });
   renderFiles();
@@ -1614,10 +1814,11 @@ async function uploadAsset(file) {
     const fd = new FormData();
     fd.append("file", file);
     const meta = await api2("POST",
-      `/api/projects/${state.project.id}/assets/${path.split("/").map(encodeURIComponent).join("/")}`, fd);
+      `/api/projects/${state.project.id}/assets/${SaveSync.encodePath(path)}`, fd);
     state.files = state.files.filter((f) => f.path !== path);
     state.files.push(meta);
     delete state.contents[path];
+    state.unsaved.delete(path);
     markPreviewStale();
     renderFiles();
     openFile(path);
@@ -1641,8 +1842,10 @@ async function api2(method, path, formData) {
 async function deleteFile(path) {
   if (path === state.project.main_path) { alert("Can't delete the main file."); return; }
   if (!confirm(`Delete file "${path}"?`)) return;
-  await api("DELETE", `/api/projects/${state.project.id}/files/${path}`);
+  await saveQueue;
+  await api("DELETE", fileUrl(path));
   delete state.contents[path];
+  state.unsaved.delete(path);
   state.files = state.files.filter((f) => f.path !== path);
   if (state.activeFile === path) state.activeFile = null;
   if (state.rootFile === path) state.rootFile = state.project.main_path;
@@ -1938,7 +2141,9 @@ async function addToPreamble(block) {
   const updated = text.slice(0, at) + block + text.slice(at);
   state.contents[root] = updated;
   try {
-    await api("PUT", `/api/projects/${state.project.id}/files/${root}`, { content: updated });
+    const res = await api("PUT", fileUrl(root), { content: updated });
+    if (res && res.hash) state.baseHash[root] = res.hash;
+    state.unsaved.delete(root);
     markPreviewStale();
     return true;
   } catch (e) {
@@ -2284,9 +2489,12 @@ function renderReport(res) {
 // ── UI helpers ──────────────────────────────────────────
 function setDirty(v) {
   state.dirty = v;
+  if (state.activeFile) {
+    if (v) state.unsaved.add(state.activeFile); else state.unsaved.delete(state.activeFile);
+  }
   $("#dirty-dot").hidden = !v;
   const row = state.activeFile && document.querySelector(`.file-row[data-path="${CSS.escape(state.activeFile)}"]`);
-  document.querySelectorAll(".file-row.dirty").forEach((r) => { if (r !== row) r.classList.remove("dirty"); });
+  document.querySelectorAll(".file-row.dirty").forEach((r) => { if (r !== row) r.classList.toggle("dirty", state.unsaved.has(r.dataset.path)); });
   if (row) row.classList.toggle("dirty", !!v);
 }
 

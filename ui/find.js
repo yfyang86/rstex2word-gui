@@ -67,6 +67,14 @@
     return matchText.replace(re1, replacement);
   }
 
+  /// Replace exactly what computeMatches highlights (case, whole word);
+  /// plain text inserts the replacement as typed.
+  function replaceMatches(text, re, replacement, isRegex) {
+    if (!re) return text;
+    re.lastIndex = 0;
+    return text.replace(re, isRegex ? replacement : () => replacement);
+  }
+
   // ── dom ────────────────────────────────────────────────────────────────
   const $ = (sel) => document.querySelector(sel);
 
@@ -234,21 +242,12 @@
     if (!src) return;
     const what = $("#fb-what").value;
     if (!what || !matches.length) return;
-    const with_ = $("#fb-with").value;
-    if (opts.regex) {
-      const { re, error } = buildRe(what, opts);
-      if (error || !re) return;
-      const n = matches.length;
-      src.value = src.value.replace(re, with_);
-      src.dispatchEvent(new Event("input", { bubbles: true }));
-      flash(`Replaced ${n}`);
-    } else {
-      const parts = src.value.split(what);
-      const n = parts.length - 1;
-      src.value = parts.join(with_);
-      src.dispatchEvent(new Event("input", { bubbles: true }));
-      flash(`Replaced ${n}`);
-    }
+    const { re, error } = buildRe(what, opts);
+    if (error || !re) return;
+    const n = (src.value.match(re) || []).length;
+    src.value = replaceMatches(src.value, re, $("#fb-with").value, opts.regex);
+    src.dispatchEvent(new Event("input", { bubbles: true }));
+    flash(`Replaced ${n}`);
     refresh();
   }
 
@@ -385,5 +384,5 @@
   }
 
   return { init, openBar, closeBar, isOpen, onSourceChanged, refresh, setSearch, clearSearch, getSearch,
-           _pure: { escapeRe, buildRe, computeMatches, expandReplacement } };
+           _pure: { escapeRe, buildRe, computeMatches, expandReplacement, replaceMatches } };
 });

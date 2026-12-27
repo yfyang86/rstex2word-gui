@@ -1,9 +1,12 @@
 //! The tex2word engine boundary — a port of `app/service.py` (convert /
 //! report / to-latex). All engine calls live here.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use fancy_regex::Regex;
 use serde_json::{json, Value};
 use tex2word::ir::ConversionReport;
 use tex2word::{ConversionResult, ConvertOptions as EngineOptions};
@@ -112,28 +115,173 @@ pub fn run_source(
     if source.trim().is_empty() {
         return Err(ConversionError("source is empty".into()));
     }
-    let base = temp_dir("tex2word-tpl-");
+    check_source(source)?;
+    let base = ScratchDir::new("tex2word-tpl-");
     let mut opts = options.engine_opts();
     if let Some(tpl) = &options.template {
         let data = crate::wordtemplates::builtin_docx(tpl)
             .map_err(|e| ConversionError(format!("conversion failed: {e}")))?;
-        let path = base.join(format!("_template_{tpl}.docx"));
+        let path = base.path().join(format!("_template_{tpl}.docx"));
         std::fs::write(&path, data)
             .map_err(|e| ConversionError(format!("conversion failed: {e}")))?;
         opts.reference_doc = Some(path.display().to_string());
     }
-    let base_str = base.display().to_string();
+    let base_str = base.path().display().to_string();
     let mut result = tex2word::convert_source(source, &base_str, &opts)
         .map_err(|e| ConversionError(format!("conversion failed: {e}")))?;
     tidy_template_messages(&mut result, &base_str);
-    let _ = std::fs::remove_dir_all(&base);
     Ok(result)
 }
 
-fn temp_dir(prefix: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("{prefix}{}", crate::db::new_id()));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+/// A temporary directory removed on drop, so error returns clean up too.
+pub(crate) struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    pub(crate) fn new(prefix: &str) -> ScratchDir {
+        let dir = std::env::temp_dir().join(format!("{prefix}{}", crate::db::new_id()));
+        let _ = std::fs::create_dir_all(&dir);
+        ScratchDir(dir)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ── confinement: what a source may read ────────────────────────────────────
+// The engine opens whatever path `\input` and friends name, so sources are
+// checked before it sees them. The patterns are the engine's own, applied one
+// by one as it does (`tex2word_frontend::preprocess`). This reads the source
+// as written: it is not a sandbox against deliberately obfuscated TeX.
+
+fn file_commands() -> &'static [Regex; 5] {
+    static RE: OnceLock<[Regex; 5]> = OnceLock::new();
+    RE.get_or_init(|| {
+        [
+            // \import{dir}{file} and relatives: the only one with two parts
+            r"\\(?:sub)?(?:import|includefrom|inputfrom)\s*\{([^}]+)\}\s*\{([^}]+)\}",
+            r"\\subfile(?:include)?\s*\{([^}]+)\}",
+            r"\\(?:input|include)\s*\{([^}]+)\}",
+            r"\\input[ \t]+(?![\\{])([^\s{}%\\]+)",
+            r"\\(?:lstinputlisting|verbatiminput)\s*(?:\[(?:[^\[\]{}]|\{[^{}]*\})*\])?\s*\{([^}]+)\}",
+        ]
+        .map(|p| Regex::new(p).expect("file command pattern"))
+    })
+}
+
+/// Whether a TeX file argument names something outside its base directory.
+fn leaves_project(target: &str) -> bool {
+    let t = target.trim();
+    if t.starts_with('/') || t.as_bytes().get(1) == Some(&b':') {
+        return true;
+    }
+    if cfg!(windows) && t.starts_with('\\') {
+        return true;
+    }
+    let mut depth = 0usize;
+    for seg in t.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." if depth == 0 => return true,
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
+/// Refuse absolute or escaping file arguments in one source. Returns the
+/// files it names.
+pub fn check_source(source: &str) -> Result<Vec<String>, ConversionError> {
+    // what the engine does to the text before it looks for these commands
+    let cleaned: String = source
+        .replace('\x0c', "\n\n")
+        .chars()
+        .filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0b' | '\x0e'..='\x1f' | '\x7f'))
+        .collect();
+    let cleaned = tex2word_frontend::preprocess::strip_comments(&cleaned);
+    let mut targets = Vec::new();
+    for re in file_commands() {
+        for caps in re.captures_iter(&cleaned).filter_map(Result::ok) {
+            let mut parts = caps
+                .iter()
+                .skip(1)
+                .flatten()
+                .map(|m| m.as_str().trim().to_string());
+            let Some(mut target) = parts.next() else {
+                continue;
+            };
+            if let Some(name) = parts.next() {
+                // \import{dir}{name}: neither half may be absolute either
+                if leaves_project(&name) {
+                    target = name;
+                } else if !leaves_project(&target) {
+                    target = format!("{}/{name}", target.trim_end_matches('/'));
+                }
+            }
+            if leaves_project(&target) {
+                return Err(ConversionError(format!(
+                    "illegal file path in the source: '{target}' (only files inside the project can be read)"
+                )));
+            }
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
+/// [`check_source`] over a project: every TeX file, plus whatever files those
+/// pull in, whatever their extension.
+pub fn check_project_sources(
+    files: &BTreeMap<String, String>,
+    assets: &BTreeMap<String, Vec<u8>>,
+    main_path: &str,
+) -> Result<(), ConversionError> {
+    const TEX: [&str; 5] = [".tex", ".ltx", ".sty", ".cls", ".tikz"];
+    let mut queue: Vec<&str> = files
+        .keys()
+        .map(String::as_str)
+        .filter(|p| *p == main_path || TEX.iter().any(|e| p.to_lowercase().ends_with(e)))
+        .collect();
+    let mut seen: HashSet<&str> = queue.iter().copied().collect();
+    while let Some(path) = queue.pop() {
+        let source = match (files.get(path), assets.get(path)) {
+            (Some(text), _) => Cow::Borrowed(text.as_str()),
+            (None, Some(blob)) => String::from_utf8_lossy(blob),
+            (None, None) => continue,
+        };
+        for target in check_source(&source)? {
+            let mut segs: Vec<&str> = Vec::new();
+            for seg in target.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        segs.pop();
+                    }
+                    s => segs.push(s),
+                }
+            }
+            // whichever directory the engine searches, the file it opens ends
+            // in the target
+            let named = [segs.join("/"), format!("{}.tex", segs.join("/"))];
+            for cand in files.keys().chain(assets.keys()) {
+                let hit = named.iter().any(|n| {
+                    cand.strip_suffix(n.as_str())
+                        .is_some_and(|head| head.is_empty() || head.ends_with('/'))
+                });
+                if hit && seen.insert(cand) {
+                    queue.push(cand);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Run the engine on a multi-file project: text files + binary assets are
@@ -151,9 +299,10 @@ pub fn run_project(
     if main_source.trim().is_empty() {
         return Err(ConversionError(format!("main file '{main_path}' is empty")));
     }
-    let base = temp_dir("tex2word-");
+    check_project_sources(files, assets, main_path)?;
+    let base = ScratchDir::new("tex2word-");
     let write = |path: &str, bytes: &[u8]| -> Result<(), ConversionError> {
-        let dest = safe_dest(&base, path)?;
+        let dest = safe_dest(base.path(), path)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ConversionError(format!("conversion failed: {e}")))?;
@@ -169,29 +318,28 @@ pub fn run_project(
     let mut opts = options.engine_opts();
     if let Some(csl) = &options.csl {
         if files.contains_key(csl) && csl.to_lowercase().ends_with(".csl") {
-            opts.csl = Some(base.join(csl).display().to_string());
+            opts.csl = Some(base.path().join(csl).display().to_string());
         }
     }
     if let Some(ref_doc) = &options.reference_doc {
         if ref_doc.to_lowercase().ends_with(".docx") && assets.contains_key(ref_doc) {
-            opts.reference_doc = Some(base.join(ref_doc).display().to_string());
+            opts.reference_doc = Some(base.path().join(ref_doc).display().to_string());
         }
     }
     if opts.reference_doc.is_none() {
         if let Some(tpl) = &options.template {
             let data = crate::wordtemplates::builtin_docx(tpl)
                 .map_err(|e| ConversionError(format!("conversion failed: {e}")))?;
-            let path = base.join(format!("_template_{tpl}.docx"));
+            let path = base.path().join(format!("_template_{tpl}.docx"));
             std::fs::write(&path, data)
                 .map_err(|e| ConversionError(format!("conversion failed: {e}")))?;
             opts.reference_doc = Some(path.display().to_string());
         }
     }
-    let base_str = base.display().to_string();
+    let base_str = base.path().display().to_string();
     let mut result = tex2word::convert_source(main_source, &base_str, &opts)
         .map_err(|e| ConversionError(format!("conversion failed: {e}")))?;
     tidy_template_messages(&mut result, &base_str);
-    let _ = std::fs::remove_dir_all(&base);
     Ok(result)
 }
 
@@ -515,6 +663,56 @@ mod tests {
         .unwrap();
         assert!(docx.len() > 1000);
         assert_eq!(report["math"]["omml"], 1);
+    }
+
+    #[test]
+    fn sources_may_not_read_outside_the_project() {
+        for bad in [
+            r"\input{/etc/passwd}",
+            r"\input /etc/passwd",
+            r"\include{../secret}",
+            r"\input{a/../../secret}",
+            r"\subfile{/tmp/x}",
+            r"\import{/etc/}{passwd}",
+            r"\subimport{../../}{x}",
+            r"\import{a}{/etc/passwd}",
+            r"\input{ \import{/etc}{passwd}",
+            r"\lstinputlisting[language=C]{/etc/passwd}",
+            r"\verbatiminput{../x}",
+            "\\in\u{1}put{/etc/passwd}",
+        ] {
+            assert!(check_source(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            r"\input{chapters/intro}",
+            r"\input{chapters/../intro}",
+            r"\input{./intro}",
+            r"\import{chapters/}{one}",
+            "% \\input{/etc/passwd}",
+            r"\includegraphics{figs/a}",
+        ] {
+            assert!(check_source(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn included_files_of_any_extension_are_checked() {
+        let files = BTreeMap::from([
+            ("main.tex".to_string(), r"\input{a.txt}".to_string()),
+            ("a.txt".to_string(), r"\input{b.dat}".to_string()),
+        ]);
+        let assets = BTreeMap::from([("b.dat".to_string(), br"\input{/etc/passwd}".to_vec())]);
+        assert!(check_project_sources(&files, &assets, "main.tex").is_err());
+        assert!(check_project_sources(&files, &BTreeMap::new(), "main.tex").is_ok());
+    }
+
+    #[test]
+    fn scratch_dirs_are_removed_on_drop() {
+        let dir = ScratchDir::new("tw-scratch-");
+        std::fs::write(dir.path().join("f"), "x").unwrap();
+        let path = dir.path().to_path_buf();
+        drop(dir);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -2,7 +2,6 @@
 //! doi.org, arXiv, DBLP, Semantic Scholar, OpenAlex, Open Library; Google
 //! Scholar only as a link). All requests go through the system proxy if set.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -30,16 +29,37 @@ fn get(url: &str, accept: &str) -> Result<String, FetchError> {
         .map_err(|e| FetchError(format!("read error: {e}")))
 }
 
+/// What the References manager needs to draw itself (`GET /api/bib/sources`);
+/// the router adds the saved preferences.
 pub fn sources() -> Value {
+    let source = |id: &str, label: &str, search: bool, about: &str| {
+        json!({ "id": id, "label": label, "search": search, "cite": true,
+                "enabled": true, "about": about })
+    };
     json!({
-           "crossref": { "label": "Crossref", "search": true, "cite": true },
-           "arxiv": { "label": "arXiv", "search": true, "cite": true },
-           "dblp": { "label": "DBLP", "search": true, "cite": true },
-    "semanticscholar": { "label": "Semantic Scholar", "search": true, "cite": true },
-           "openalex": { "label": "OpenAlex", "search": true, "cite": true },
-           "openlibrary": { "label": "Open Library", "search": false, "cite": true },
-           "scholar": { "label": "Google Scholar", "search": false, "cite": false },
-       })
+        "online": true,
+        "sources": [
+            source("crossref", "Crossref", true, "DOIs of journals, books and proceedings"),
+            source("arxiv", "arXiv", true, "preprints"),
+            source("dblp", "DBLP", true, "computer science"),
+            source("semanticscholar", "Semantic Scholar", true, "papers across fields"),
+            source("openalex", "OpenAlex", true, "an open index of scholarly works"),
+            source("openlibrary", "Open Library", false, "books, by ISBN"),
+        ],
+        "scholar": {
+            "url": "https://scholar.google.com/scholar?q={q}",
+            "note": "Google Scholar has no API: opens in your browser",
+        },
+        "types": bibtex::type_specs(),
+        "cleanups": bibtex::CLEANUPS
+            .iter()
+            .map(|(id, label)| (id.to_string(), Value::from(*label)))
+            .collect::<serde_json::Map<String, Value>>(),
+        "cite_commands": [
+            "cite", "citep", "citet", "parencite", "textcite", "autocite", "footcite",
+        ],
+        "key_tokens": bibtex::KEY_TOKENS,
+    })
 }
 
 /// What a lookup string is: a DOI, an arXiv id, or an ISBN.
@@ -470,8 +490,13 @@ pub fn parse_semanticscholar(text: &str) -> Result<Vec<Value>, FetchError> {
     let items = data["data"].as_array().cloned().unwrap_or_default();
     let mut out = Vec::new();
     for it in items {
-        let p = &it["paper"];
-        if p.is_null() {
+        // search results are the papers themselves; citation lists wrap them
+        let p = if it["paper"].is_object() {
+            &it["paper"]
+        } else {
+            &it
+        };
+        if p["title"].is_null() {
             continue;
         }
         let mut f = BibMap::new();
@@ -571,7 +596,8 @@ pub fn parse_openalex(text: &str) -> Result<Vec<Value>, FetchError> {
 pub fn parse_openlibrary(text: &str, isbn: &str) -> Result<Vec<Value>, FetchError> {
     let data: Value =
         serde_json::from_str(text).map_err(|e| FetchError(format!("bad JSON: {e}")))?;
-    let rec = &data["ISBN"][isbn.to_uppercase()];
+    // `jscmd=data` keys each record by the whole bibkey
+    let rec = &data[format!("ISBN:{}", isbn.to_uppercase())];
     if rec.is_null() {
         return Ok(Vec::new());
     }
@@ -824,6 +850,18 @@ mod tests {
         assert_eq!(c["fields"]["year"], "2023");
         assert_eq!(c["title"], "A Paper Title");
         assert_eq!(c["fields"]["month"], "#jan#");
+    }
+
+    #[test]
+    fn semanticscholar_search_and_openlibrary_shapes() {
+        let body = r#"{"total":1,"data":[{"paperId":"x","title":"A Paper","year":2020}]}"#;
+        let out = parse_semanticscholar(body).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["title"], "A Paper");
+        let body = r#"{"ISBN:0306406152":{"title":"A Book"}}"#;
+        let out = parse_openlibrary(body, "0306406152").unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["title"], "A Book");
     }
 
     #[test]

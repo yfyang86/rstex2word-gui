@@ -1930,7 +1930,7 @@ pub fn resolve_llm(app: &App) -> Result<(Provider, Option<String>), String> {
         .get(&name)
         .filter(|p| p.enabled)
         .ok_or_else(|| format!("the provider {name} is disabled or missing"))?;
-    if !provider.has_key() {
+    if provider.needs_key() && !provider.has_key() {
         return Err(format!(
             "the provider {} has no API key set — add one in Assistant settings",
             name

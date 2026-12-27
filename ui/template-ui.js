@@ -333,7 +333,9 @@ async function tplRenderPages() {
 
 async function tplRemove(path) {
   if (!confirm(`Delete ${path} from the project? Conversions go back to ${tplInfo("").name}.`)) return;
-  try { await api("DELETE", `/api/projects/${state.project.id}/files/${path}`); } catch (e) { alert(e.message); return; }
+  try { await api("DELETE", fileUrl(path)); } catch (e) { alert(e.message); return; }
+  delete state.contents[path];
+  state.unsaved.delete(path);
   state.files = state.files.filter((f) => f.path !== path);
   renderFiles();
   if (TPL.sel === path) tplSetSelection("");

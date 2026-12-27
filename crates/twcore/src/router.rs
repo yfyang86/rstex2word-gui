@@ -13,7 +13,7 @@ use crate::{jobs::JobStore, App};
 
 /// The engine version reported by `/api/health` / `/api/config`. The crate
 /// doesn't export a version const; keep in sync with the `tex2word` dep.
-pub const ENGINE_VERSION: &str = "2.4.0";
+pub const ENGINE_VERSION: &str = "2.5.0";
 
 /// The FastAPI `HTTPException` equivalent.
 #[derive(Debug, thiserror::Error)]
@@ -80,20 +80,31 @@ pub struct MultipartBody {
     pub extra: Option<Map<String, Value>>,
 }
 
-/// Dispatch one API call.
+/// Dispatch one API call from the desktop IPC (or in process). There is no
+/// header channel there, so a request without a token is the process session.
 pub fn dispatch(app: &App, method: &str, path: &str, body: Value) -> Result<Out, ApiError> {
-    dispatch_with(app, method, path, body, None)
+    dispatch_from(app, method, path, body, None, true)
 }
 
-/// `dispatch` with a bearer token (the HTTP harness extracts it from the
-/// Authorization header; the desktop IPC has no header channel and relies on
-/// the process session instead).
+/// Dispatch one call that arrived over HTTP: only the request's own token
+/// (Authorization header, cookie or `?access_token=`) signs it in.
 pub fn dispatch_with(
     app: &App,
     method: &str,
     path: &str,
     body: Value,
     token: Option<&str>,
+) -> Result<Out, ApiError> {
+    dispatch_from(app, method, path, body, token, false)
+}
+
+fn dispatch_from(
+    app: &App,
+    method: &str,
+    path: &str,
+    body: Value,
+    token: Option<&str>,
+    ipc: bool,
 ) -> Result<Out, ApiError> {
     let (path, query) = match path.split_once('?') {
         Some((p, q)) => (p, q),
@@ -103,7 +114,7 @@ pub fn dispatch_with(
     if segs.first().map(String::as_str) != Some("api") {
         return Err(ApiError::not_found("path"));
     }
-    route(app, method, &segs[1..], body, query, token)
+    route(app, method, &segs[1..], body, query, token, ipc)
 }
 
 /// The first value of `key` in a urlencoded query string.
@@ -173,6 +184,7 @@ fn route(
     body: Value,
     query: &str,
     token: Option<&str>,
+    ipc: bool,
 ) -> Result<Out, ApiError> {
     // ── accounts (S4) ─────────────────────────────────────────────────────
     // Once accounts exist everything but config/health/auth requires a
@@ -185,7 +197,13 @@ fn route(
     // token as ?access_token= (bridge withToken)
     let query_token = query_get(query, "access_token");
     let token = token.or_else(|| query_token.as_deref());
-    let who = app.sessions.read().resolve(&app.db, token);
+    // a token that doesn't resolve is nobody; no token is the process session
+    // on the desktop only
+    let who = if ipc || token.is_some() {
+        app.sessions.read().resolve(&app.db, token)
+    } else {
+        None
+    };
 
     if auth_on {
         let open = matches!(
@@ -195,7 +213,11 @@ fn route(
         if !open && who.is_none() {
             return Err(ApiError::new(401, "sign in required"));
         }
+        if let Some(sess) = &who {
+            authorize(app, sess, segs)?;
+        }
     }
+    let user = who.as_ref().map(|s| s.username.as_str());
     match (method, segs) {
         ("GET", s) if eq_segs(s, &["health"]) => health(),
         ("GET", s) if eq_segs(s, &["config"]) => app_config(app),
@@ -306,9 +328,13 @@ fn route(
             let actor = require_admin(app, &who)?;
             let to = query_get(query, "projects").unwrap_or_else(|| "transfer".into());
             let beneficiary = actor.username.clone();
-            crate::accounts::UserStore::new(app.db.clone())
+            let removed = crate::accounts::UserStore::new(app.db.clone())
                 .delete(&s[2], &beneficiary, &to, &beneficiary)
                 .map_err(ApiError::unprocessable)?;
+            // their unsaved edits must not outlive the rows
+            for pid in removed {
+                app.workspace.invalidate(&pid);
+            }
             app.sessions.write().sign_out_user(&s[2]);
             Ok(Out::no_content())
         }
@@ -336,7 +362,6 @@ fn route(
             if n == 0 {
                 return Err(ApiError::not_found("project"));
             }
-            app.workspace.invalidate(&s[2]);
             Ok(Out::ok(json!({ "id": s[2], "owner": owner })))
         }
         ("GET", s) if eq_segs(s, &["admin", "security"]) => {
@@ -345,23 +370,12 @@ fn route(
         }
 
         // ---- projects ------------------------------------------------------
-        ("POST", s) if eq_segs(s, &["projects"]) => create_project(app, &body, &store(app)),
-        ("GET", s) if eq_segs(s, &["projects"]) => {
-            let all = store(app).list();
-            let visible = if auth_on {
-                match who.as_ref() {
-                    Some(sess) if sess.role == "admin" => all,
-                    Some(sess) => all
-                        .into_iter()
-                        .filter(|p| p["owner"].as_str() == Some(sess.username.as_str()))
-                        .collect(),
-                    None => Vec::new(),
-                }
-            } else {
-                all
-            };
-            Ok(Out::ok(Value::Array(visible)))
-        }
+        ("POST", s) if eq_segs(s, &["projects"]) => create_project(app, &body, &store(app), user),
+        ("GET", s) if eq_segs(s, &["projects"]) => Ok(Out::ok(Value::Array(visible_projects(
+            app,
+            auth_on,
+            who.as_ref(),
+        )))),
         ("GET", s) if s.len() == 2 && s[0] == "projects" => {
             let mut p = store(app)
                 .meta(&s[1])
@@ -387,8 +401,9 @@ fn route(
             Ok(Out::ok(p))
         }
         ("DELETE", s) if s.len() == 2 && s[0] == "projects" => {
-            app.workspace.invalidate(&s[1]);
+            // the row first: an entry reloaded in between is dropped with it
             if store(app).delete(&s[1]) {
+                app.workspace.invalidate(&s[1]);
                 Ok(Out::no_content())
             } else {
                 Err(ApiError::not_found("project"))
@@ -521,6 +536,7 @@ fn route(
         // POST /api/projects/{id}/assets/{path...} (multipart file upload)
         ("POST", s) if s.len() >= 4 && s[0] == "projects" && s[2] == "assets" => {
             let path = join_tail(&s[3..]);
+            crate::safepath::check(&path).map_err(ApiError::unprocessable)?;
             let mp =
                 multipart(&body).ok_or_else(|| ApiError::new(422, "multipart file required"))?;
             let data = mp.data_b64.unwrap_or_default();
@@ -569,8 +585,8 @@ fn route(
         }
 
         // ---- convert --------------------------------------------------------
-        ("POST", s) if eq_segs(s, &["convert"]) => convert_source_sync_app(app, &body),
-        ("POST", s) if eq_segs(s, &["convert", "async"]) => convert_source_async(app, &body),
+        ("POST", s) if eq_segs(s, &["convert"]) => convert_source_sync_app(app, &body, user),
+        ("POST", s) if eq_segs(s, &["convert", "async"]) => convert_source_async(app, &body, user),
         ("GET", s) if s.len() == 2 && s[0] == "artifacts" => {
             let st = ArtifactStore::new(app.db.clone());
             let (filename, mime, data) = st
@@ -594,6 +610,7 @@ fn route(
         // ---- app settings (proxy, auto-save, working set) --------------------
         ("GET", s) if eq_segs(s, &["app", "settings"]) => Ok(Out::ok(app_settings_all(app))),
         ("PUT", s) if eq_segs(s, &["app", "settings"]) => {
+            require_can_manage(app, &who)?;
             Ok(Out::ok(update_app_settings_all(app, &body)))
         }
         ("GET", s) if eq_segs(s, &["app", "net-test"]) => Ok(Out::ok(crate::net::net_test())),
@@ -718,7 +735,13 @@ fn route(
             let events = crate::agent::agent_turn(app, &s[1], &body)?;
             Ok(Out::ok(json!({ "__sse": events })))
         }
-        ("POST", s) if s.len() == 5 && s[0] == "conversations" && s[3] == "changes" => {
+        // /api/conversations/{cid}/messages/{mid}/changes
+        ("POST", s)
+            if s.len() == 5
+                && s[0] == "conversations"
+                && s[2] == "messages"
+                && s[4] == "changes" =>
+        {
             let action = body
                 .get("action")
                 .and_then(Value::as_str)
@@ -731,7 +754,7 @@ fn route(
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             });
-            let r = crate::agent::apply_changes(app, &s[1], &s[2], action, paths.as_deref())?;
+            let r = crate::agent::apply_changes(app, &s[1], &s[3], action, paths.as_deref())?;
             Ok(Out::ok(r))
         }
 
@@ -902,11 +925,12 @@ fn route(
             Ok(Out::ok(c))
         }
         ("DELETE", s) if s.len() == 4 && s[0] == "conversations" && s[2] == "messages" => {
-            if (crate::chat::ChatStore { db: &app.db }).delete_message(&s[1], &s[3]) {
-                Ok(Out::no_content())
-            } else {
-                Err(ApiError::not_found("message"))
+            let chat = crate::chat::ChatStore { db: &app.db };
+            if !chat.delete_message(&s[1], &s[3]) {
+                return Err(ApiError::not_found("message"));
             }
+            // the chat panel redraws from what is left
+            Ok(Out::ok(json!({ "conversation": chat.conversation(&s[1]) })))
         }
         ("GET", s) if s.len() == 3 && s[0] == "conversations" && s[2] == "export" => {
             let md = crate::chat::ChatStore { db: &app.db }.export_markdown(&s[1]);
@@ -940,7 +964,9 @@ fn route(
         ("DELETE", s)
             if s.len() == 5 && s[0] == "projects" && s[2] == "bib" && s[3] == "entries" =>
         {
-            bib_delete_entry(app, &s[1], &s[4], &body)
+            // DELETE carries no body: the .bib is named in the query
+            let file = query_get(query, "file");
+            bib_delete_entry(app, &s[1], &s[4], file.as_deref())
         }
         ("PUT", s)
             if s.len() == 6
@@ -970,13 +996,18 @@ fn route(
                 && s[3] == "entries"
                 && s[5] == "fetch" =>
         {
-            bib_fetch_entry(app, &s[1], &s[4])
+            let file = query_get(query, "file");
+            bib_fetch_entry(app, &s[1], &s[4], file.as_deref())
         }
-        ("GET", s) if eq_segs(s, &["bib", "sources"]) => Ok(Out::ok(crate::bibfetch::sources())),
+        ("GET", s) if eq_segs(s, &["bib", "sources"]) => {
+            let mut sources = crate::bibfetch::sources();
+            sources["prefs"] = bib_prefs(app);
+            Ok(Out::ok(sources))
+        }
         ("GET", s) if eq_segs(s, &["bib", "lookup"]) => {
             let q = query_get(query, "q").unwrap_or_default();
             match crate::bibfetch::lookup(&q) {
-                Ok(items) => Ok(Out::ok(json!({ "query": q, "items": items }))),
+                Ok(results) => Ok(Out::ok(json!({ "query": q, "results": results }))),
                 Err(e) => Err(ApiError::new(422, e.0)),
             }
         }
@@ -986,10 +1017,20 @@ fn route(
             let limit = query_get(query, "limit")
                 .and_then(|l| l.parse::<usize>().ok())
                 .unwrap_or(10);
-            match crate::bibfetch::search(&source, &q, limit) {
-                Ok(items) => Ok(Out::ok(
-                    json!({ "query": q, "source": source, "items": items }),
-                )),
+            // a DOI / arXiv id / ISBN typed into search is looked up directly
+            let identifier = crate::bibfetch::identify(&q);
+            let found = match &identifier {
+                Some(_) => crate::bibfetch::lookup(&q),
+                None => crate::bibfetch::search(&source, &q, limit),
+            };
+            match found {
+                Ok(results) => {
+                    let mut out = json!({ "query": q, "source": source, "results": results });
+                    if let Some((kind, id)) = identifier {
+                        out["identifier"] = json!({ "kind": kind, "id": id });
+                    }
+                    Ok(Out::ok(out))
+                }
                 Err(e) => Err(ApiError::new(422, e.0)),
             }
         }
@@ -1033,16 +1074,24 @@ fn route(
         }
 
         // ---- coverage -------------------------------------------------------
-        ("GET", s) if eq_segs(s, &["coverage"]) => coverage(app),
-        ("GET", s) if eq_segs(s, &["coverage.html"]) => coverage_html(app),
+        ("GET", s) if eq_segs(s, &["coverage"]) => {
+            coverage(app, &visible_projects(app, auth_on, who.as_ref()))
+        }
+        ("GET", s) if eq_segs(s, &["coverage.html"]) => {
+            coverage_html(app, &visible_projects(app, auth_on, who.as_ref()))
+        }
 
         // ---- import ---------------------------------------------------------
         ("POST", s) if eq_segs(s, &["markdown", "to-tex"]) => markdown_to_tex(&body),
         ("POST", s) if eq_segs(s, &["projects", "import", "markdown"]) => {
-            import_markdown(app, &body)
+            import_markdown(app, &body, user)
         }
-        ("POST", s) if eq_segs(s, &["projects", "import", "arxiv"]) => import_arxiv(app, &body),
-        ("POST", s) if eq_segs(s, &["projects", "import", "archive"]) => import_archive(app, &body),
+        ("POST", s) if eq_segs(s, &["projects", "import", "arxiv"]) => {
+            import_arxiv(app, &body, user)
+        }
+        ("POST", s) if eq_segs(s, &["projects", "import", "archive"]) => {
+            import_archive(app, &body, user)
+        }
 
         // ---- preview --------------------------------------------------------
         ("POST", s) if eq_segs(s, &["preview"]) => preview_source(&body),
@@ -1053,12 +1102,12 @@ fn route(
             preview_project(app, &s[1], &body)
         }
         ("POST", s) if s.len() == 3 && s[0] == "projects" && s[2] == "convert" => {
-            convert_project_sync(app, &s[1], &body)
+            convert_project_sync(app, &s[1], &body, user)
         }
         ("POST", s)
             if s.len() == 4 && s[0] == "projects" && s[2] == "convert" && s[3] == "async" =>
         {
-            convert_project_async(app, &s[1], &body)
+            convert_project_async(app, &s[1], &body, user)
         }
 
         _ => Err(ApiError::not_found(&format!(
@@ -1151,6 +1200,7 @@ fn put_file(app: &App, pid: &str, path: &str, body: &Value) -> Result<Out, ApiEr
     if path.is_empty() {
         return Err(ApiError::unprocessable("file path is required"));
     }
+    crate::safepath::check(path).map_err(ApiError::unprocessable)?;
 
     if let Some(bh) = base_hash {
         if !force {
@@ -1369,24 +1419,121 @@ fn admin_security(app: &App) -> Value {
     })
 }
 
-fn create_project(app: &App, body: &Value, st: &ProjectStore) -> Result<Out, ApiError> {
+/// The projects the list and the coverage dashboard show: everything for
+/// admins (and without accounts), otherwise the user's own.
+fn visible_projects(
+    app: &App,
+    auth_on: bool,
+    who: Option<&crate::accounts::Session>,
+) -> Vec<Value> {
+    let all = store(app).list();
+    if !auth_on {
+        return all;
+    }
+    match who {
+        Some(sess) if sess.role == "admin" => all,
+        Some(sess) => all
+            .into_iter()
+            .filter(|p| p["owner"].as_str() == Some(sess.username.as_str()))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Non-admins reach their own and unowned projects and whatever hangs off
+/// those (conversations, jobs, artifacts). Anything else reads as missing.
+fn authorize(app: &App, sess: &crate::accounts::Session, segs: &[String]) -> Result<(), ApiError> {
+    if sess.role == "admin" {
+        return Ok(());
+    }
+    let me = sess.username.as_str();
+    let mine = |owner: Option<String>| owner.map_or(true, |o| o.is_empty() || o == me);
+    let project = |pid: &str| -> Result<(), ApiError> {
+        let conn = app.db.conn.lock();
+        let owner: Option<Option<String>> = conn
+            .query_row(
+                "SELECT owner_id FROM projects WHERE id = ?1",
+                rusqlite::params![pid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ApiError::new(500, e.to_string()))?;
+        match owner {
+            Some(owner) if mine(owner.clone()) => Ok(()),
+            _ => Err(ApiError::not_found("project")),
+        }
+    };
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    match segs.as_slice() {
+        ["projects", "import", ..] => Ok(()),
+        ["projects", pid, rest @ ..] => {
+            project(pid)?;
+            // a build can only be cancelled through its own project
+            if let ["kg", "jobs", job, "cancel"] = rest {
+                let scope = JobStore::new(app.db.clone()).scope(job);
+                if scope.and_then(|(p, _)| p).as_deref() != Some(*pid) {
+                    return Err(ApiError::not_found("job"));
+                }
+            }
+            Ok(())
+        }
+        ["conversations", cid, ..] => {
+            let pid: Option<String> = {
+                let conn = app.db.conn.lock();
+                conn.query_row(
+                    "SELECT project_id FROM conversations WHERE id = ?1",
+                    rusqlite::params![cid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ApiError::new(500, e.to_string()))?
+                .flatten()
+            };
+            pid.map_or(Ok(()), |pid| project(&pid))
+        }
+        ["jobs", job] => match JobStore::new(app.db.clone()).scope(job) {
+            Some((Some(pid), _)) => project(&pid),
+            Some((None, owner)) if !mine(owner.clone()) => Err(ApiError::not_found("job")),
+            _ => Ok(()),
+        },
+        ["artifacts", id] if !mine(ArtifactStore::new(app.db.clone()).owner(id)) => {
+            Err(ApiError::not_found("artifact"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// New projects belong to whoever asked for them.
+fn assign_owner(app: &App, project: &mut Value, user: Option<&str>) {
+    let (Some(user), Some(pid)) = (user, project["id"].as_str().map(str::to_string)) else {
+        return;
+    };
+    let conn = app.db.conn.lock();
+    let _ = conn.execute(
+        "UPDATE projects SET owner_id = ?1 WHERE id = ?2",
+        rusqlite::params![user, pid],
+    );
+    drop(conn);
+    project["owner"] = json!(user);
+}
+
+fn create_project(
+    app: &App,
+    body: &Value,
+    st: &ProjectStore,
+    user: Option<&str>,
+) -> Result<Out, ApiError> {
     let name = str_field(body, "name").unwrap_or("");
     let kind = str_field(body, "kind");
     let main_path = str_field(body, "main_path");
     let files = body.get("files").and_then(Value::as_object);
-    let p = st
+    let mut p = st
         .create(name, kind, main_path, files)
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     if let Some(pid) = p["id"].as_str() {
         app.workspace.invalidate(pid); // bulk DB write: drop any stale entry
-        if let Some(sess) = app.sessions.read().current.as_ref() {
-            let conn = app.db.conn.lock();
-            let _ = conn.execute(
-                "UPDATE projects SET owner_id = ?1 WHERE id = ?2",
-                rusqlite::params![sess.username, pid],
-            );
-        }
     }
+    assign_owner(app, &mut p, user);
     Ok(Out::created(p))
 }
 
@@ -1502,9 +1649,18 @@ fn safe_filename(name: Option<&str>, default: &str) -> String {
     cleaned
 }
 
-fn convert_response_with(app: &App, docx: Vec<u8>, filename: String, report: Value) -> Out {
+fn convert_response_with(
+    app: &App,
+    docx: Vec<u8>,
+    filename: String,
+    report: Value,
+    user: Option<&str>,
+) -> Out {
     let store = ArtifactStore::new(app.db.clone());
     let artifact_id = store.put(&docx, &filename, DOCX_MIME);
+    if let Some(user) = user {
+        store.set_owner(&artifact_id, user);
+    }
     Out::ok(json!({
         "artifact_id": artifact_id,
         "filename": filename,
@@ -1513,7 +1669,7 @@ fn convert_response_with(app: &App, docx: Vec<u8>, filename: String, report: Val
     }))
 }
 
-fn convert_source_sync_app(app: &App, body: &Value) -> Result<Out, ApiError> {
+fn convert_source_sync_app(app: &App, body: &Value, user: Option<&str>) -> Result<Out, ApiError> {
     let source = body.get("source").and_then(Value::as_str).unwrap_or("");
     let options = ConvertOptions::from_payload(body.get("options"))
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
@@ -1523,10 +1679,10 @@ fn convert_source_sync_app(app: &App, body: &Value) -> Result<Out, ApiError> {
         body.get("filename").and_then(Value::as_str),
         "document.docx",
     );
-    Ok(convert_response_with(app, docx, filename, report))
+    Ok(convert_response_with(app, docx, filename, report, user))
 }
 
-fn convert_source_async(app: &App, body: &Value) -> Result<Out, ApiError> {
+fn convert_source_async(app: &App, body: &Value, user: Option<&str>) -> Result<Out, ApiError> {
     let opts = ConvertOptions::from_payload(body.get("options"))
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let source = body
@@ -1543,6 +1699,10 @@ fn convert_source_async(app: &App, body: &Value) -> Result<Out, ApiError> {
     let job_id = job["id"].as_str().unwrap().to_string();
     let db = app.db.clone();
     let worker_id = job_id.clone();
+    let owner = user.map(str::to_string);
+    if let Some(owner) = &owner {
+        jobs.set_owner(&job_id, owner);
+    }
     app.queue.submit(move || {
         let jobs = JobStore::new(db.clone());
         let store = ArtifactStore::new(db.clone());
@@ -1550,6 +1710,9 @@ fn convert_source_async(app: &App, body: &Value) -> Result<Out, ApiError> {
         match service::convert(&source, &opts) {
             Ok((docx, report)) => {
                 let art = store.put(&docx, &filename, DOCX_MIME);
+                if let Some(owner) = &owner {
+                    store.set_owner(&art, owner);
+                }
                 jobs.set_done(&worker_id, &art, &report);
             }
             Err(e) => jobs.set_error(&worker_id, &e.to_string()),
@@ -1568,15 +1731,14 @@ fn files_json(files: &std::collections::BTreeMap<String, String>) -> Map<String,
 }
 
 /// `GET /api/coverage` — aggregate metrics across all projects.
-fn coverage(app: &App) -> Result<Out, ApiError> {
-    let st = ProjectStore::new(app.db.clone());
+fn coverage(app: &App, projects: &[Value]) -> Result<Out, ApiError> {
     let mut items: Vec<(
         String,
         BTreeMap<String, String>,
         String,
         BTreeMap<String, Vec<u8>>,
     )> = Vec::new();
-    for p in st.list() {
+    for p in projects {
         let pid = p["id"].as_str().unwrap_or("").to_string();
         let label = p["name"].as_str().unwrap_or("").to_string();
         let main = p["main_path"].as_str().unwrap_or("main.tex").to_string();
@@ -1608,15 +1770,14 @@ fn coverage(app: &App) -> Result<Out, ApiError> {
 }
 
 /// `GET /api/coverage.html` — the engine's own dashboard page.
-fn coverage_html(app: &App) -> Result<Out, ApiError> {
-    let st = ProjectStore::new(app.db.clone());
+fn coverage_html(app: &App, projects: &[Value]) -> Result<Out, ApiError> {
     let mut items: Vec<(
         String,
         BTreeMap<String, String>,
         String,
         BTreeMap<String, Vec<u8>>,
     )> = Vec::new();
-    for p in st.list() {
+    for p in projects {
         let pid = p["id"].as_str().unwrap_or("").to_string();
         let main = p["main_path"].as_str().unwrap_or("main.tex").to_string();
         let Some(files) = app.workspace.file_map(&pid) else {
@@ -1928,24 +2089,21 @@ fn chat_message(app: &App, cid: &str, body: &Value) -> Result<Out, ApiError> {
         return Err(ApiError::not_found("conversation"));
     };
     let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+    if content.trim().is_empty() {
+        return Err(ApiError::unprocessable("the message is empty"));
+    }
+    // fail on a missing provider before the message is stored
+    let provider = resolve_provider(app, body.get("provider").and_then(Value::as_str))?;
+    let model = provider_model(app, &provider, body.get("model").and_then(Value::as_str));
     let user_msg = chat.add_message(
         cid,
         "user",
         content,
         body.get("skill").and_then(Value::as_str),
-        None,
+        chat.tip(cid).as_deref(),
         None,
     );
-    let provider = resolve_provider(app, body.get("provider").and_then(Value::as_str))?;
-    let model = provider_model(app, &provider, body.get("model").and_then(Value::as_str));
-    let history: Vec<crate::llmcore::ChatMsg> = chat
-        .branch_messages(cid, Some(user_msg["id"].as_str().unwrap_or("")))
-        .iter()
-        .map(|m| crate::llmcore::ChatMsg {
-            role: m["role"].as_str().unwrap_or("user").to_string(),
-            content: m["content"].as_str().unwrap_or("").to_string(),
-        })
-        .collect();
+    let history = chat_history(&chat, cid, &user_msg);
     let reply = crate::llmcore::complete(
         &provider,
         &crate::llmcore::system_prompt(None, None),
@@ -1978,24 +2136,21 @@ fn chat_message_stream(app: &App, cid: &str, body: &Value) -> Result<Out, ApiErr
         return Err(ApiError::not_found("conversation"));
     };
     let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+    if content.trim().is_empty() {
+        return Err(ApiError::unprocessable("the message is empty"));
+    }
+    // fail on a missing provider before the message is stored
+    let provider = resolve_provider(app, body.get("provider").and_then(Value::as_str))?;
+    let model = provider_model(app, &provider, body.get("model").and_then(Value::as_str));
     let user_msg = chat.add_message(
         cid,
         "user",
         content,
         body.get("skill").and_then(Value::as_str),
-        None,
+        chat.tip(cid).as_deref(),
         None,
     );
-    let provider = resolve_provider(app, body.get("provider").and_then(Value::as_str))?;
-    let model = provider_model(app, &provider, body.get("model").and_then(Value::as_str));
-    let history: Vec<crate::llmcore::ChatMsg> = chat
-        .branch_messages(cid, Some(user_msg["id"].as_str().unwrap_or("")))
-        .iter()
-        .map(|m| crate::llmcore::ChatMsg {
-            role: m["role"].as_str().unwrap_or("user").to_string(),
-            content: m["content"].as_str().unwrap_or("").to_string(),
-        })
-        .collect();
+    let history = chat_history(&chat, cid, &user_msg);
     let (events, reply) = crate::llmcore::stream_collect(
         &provider,
         &crate::llmcore::system_prompt(None, None),
@@ -2018,6 +2173,23 @@ fn chat_message_stream(app: &App, cid: &str, body: &Value) -> Result<Out, ApiErr
         last["conversation"] = chat.conversation(cid).unwrap_or(Value::Null);
     }
     Ok(Out::ok(json!({ "__sse": evs })))
+}
+
+/// The branch ending at `tip`, as the messages to send.
+fn chat_history(
+    chat: &crate::chat::ChatStore,
+    cid: &str,
+    tip: &Value,
+) -> Vec<crate::llmcore::ChatMsg> {
+    chat.branch_messages(cid, tip["id"].as_str())
+        .iter()
+        .map(|m| crate::llmcore::ChatMsg {
+            role: m["role"].as_str().unwrap_or("user").to_string(),
+            content: m["content"].as_str().unwrap_or("").to_string(),
+        })
+        // providers reject empty messages (a failed turn leaves one)
+        .filter(|m| !m.content.is_empty())
+        .collect()
 }
 
 // ── bibliography helpers ───────────────────────────────────────────────────
@@ -2074,6 +2246,7 @@ fn bib_valid_path(path: &str) -> Result<String, ApiError> {
         || path
             .split('/')
             .any(|p| p.is_empty() || p == "." || p == "..")
+        || !crate::safepath::is_safe(path)
     {
         return Err(ApiError::new(
             422,
@@ -2145,16 +2318,11 @@ fn bib_rename_in_tex(
         if !(path.to_lowercase().ends_with(".tex") || path.to_lowercase().ends_with(".ltx")) {
             continue;
         }
-        let mut new = src.clone();
-        let mut n = 0usize;
-        for (old, nw) in renames {
-            let (t, c) = crate::bibtex::rename_citations(&new, old, nw);
-            new = t;
-            n += c;
-        }
-        if n > 0 && new != *src {
-            let _ = bib_save(app, pid, path, &new);
-            changed.insert(path.clone(), Value::from(n));
+        // one pass, so chained and swapped keys don't run into each other
+        let (new, n) = crate::bibtex::rename_citations_map(src, renames);
+        if n > 0 && new != *src && bib_save(app, pid, path, &new).is_ok() {
+            // the SPA loads each value into the editor as the file's new text
+            changed.insert(path.clone(), Value::from(new));
         }
     }
     Value::Object(changed)
@@ -2355,11 +2523,26 @@ fn bib_create_entry(app: &App, pid: &str, body: &Value) -> Result<Out, ApiError>
         ));
     }
     if !body.get("force").and_then(Value::as_bool).unwrap_or(false) {
-        for e in &ctx.db.entries {
-            let r = crate::bibtex::is_duplicate(&fields, &e.as_dict());
-            if !r.is_empty() {
-                return Err(ApiError::new(409, format!("looks like {} ({})", e.key, r)));
-            }
+        let duplicates: Vec<Value> = ctx
+            .db
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let r = crate::bibtex::is_duplicate(&fields, &e.as_dict());
+                (!r.is_empty()).then(|| json!({ "key": e.key, "reason": r }))
+            })
+            .collect();
+        if let Some(d) = duplicates.first() {
+            // an object, so the SPA can name it and offer "add anyway"
+            let message = format!(
+                "looks like {} ({})",
+                d["key"].as_str().unwrap_or_default(),
+                d["reason"].as_str().unwrap_or_default()
+            );
+            return Ok(Out::Json(
+                json!({ "detail": { "message": message, "duplicates": duplicates } }),
+                409,
+            ));
         }
     }
     let entry = crate::bibtex::build_entry(&ctx.db, etype, &key, &fields, None)
@@ -2452,8 +2635,8 @@ fn bib_update_entry(app: &App, pid: &str, key: &str, body: &Value) -> Result<Out
     })))
 }
 
-fn bib_delete_entry(app: &App, pid: &str, key: &str, body: &Value) -> Result<Out, ApiError> {
-    let ctx = bib_load(app, pid, body.get("file").and_then(Value::as_str), false)?;
+fn bib_delete_entry(app: &App, pid: &str, key: &str, file: Option<&str>) -> Result<Out, ApiError> {
+    let ctx = bib_load(app, pid, file, false)?;
     let text = crate::bibtex::delete_entry(&ctx.db, key).map_err(|e| ApiError::new(404, e.0))?;
     bib_save(app, pid, &ctx.path, &text)?;
     Ok(Out::ok(json!({ "file": ctx.path, "content": text })))
@@ -2572,8 +2755,13 @@ fn bib_import(app: &App, pid: &str, body: &Value) -> Result<Out, ApiError> {
         .unwrap_or("skip");
     let mut added: Vec<String> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
-    let mut existing: Vec<BTreeMap<String, String>> =
-        ctx.db.entries.iter().map(|e| e.as_dict()).collect();
+    // `(key, fields)` of the file's entries, then of those added by this import
+    let mut existing: Vec<(String, BTreeMap<String, String>)> = ctx
+        .db
+        .entries
+        .iter()
+        .map(|e| (e.key.clone(), e.as_dict()))
+        .collect();
     let mut keys = ctx
         .db
         .entries
@@ -2586,13 +2774,9 @@ fn bib_import(app: &App, pid: &str, body: &Value) -> Result<Out, ApiError> {
         .unwrap_or(crate::bibtex::DEFAULT_KEY_PATTERN)
         .to_string();
     for (etype, key, vals) in incoming {
-        let dup = existing.iter().enumerate().find_map(|(i, ex)| {
+        let dup = existing.iter().find_map(|(key, ex)| {
             let r = crate::bibtex::is_duplicate(&vals, ex);
-            if r.is_empty() {
-                None
-            } else {
-                Some((ctx.db.entries[i].key.clone(), r))
-            }
+            (!r.is_empty()).then(|| (key.clone(), r))
         });
         if let Some((dup_key, reason)) = dup {
             if duplicates_mode != "add" {
@@ -2638,7 +2822,7 @@ fn bib_import(app: &App, pid: &str, body: &Value) -> Result<Out, ApiError> {
             Ok(entry) => {
                 text = crate::bibtex::append_entry(&cur, &entry);
                 keys.push(k.clone());
-                existing.push(vals);
+                existing.push((k.clone(), vals));
                 added.push(k);
             }
             Err(e) => errors.push(json!({ "line": 0, "message": format!("{}: {}", if key.is_empty() { vals.get("title").map(|t| t.chars().take(40).collect::<String>()).unwrap_or_default() } else { key.clone() }, e.0) })),
@@ -2734,34 +2918,45 @@ fn bib_regenerate_keys(app: &App, pid: &str, body: &Value) -> Result<Out, ApiErr
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect()
     });
-    let targets: Vec<&crate::bibtex::Entry> = ctx
-        .db
-        .entries
-        .iter()
-        .filter(|e| {
-            want_keys
-                .as_ref()
-                .map(|w| w.contains(&e.key))
-                .unwrap_or(true)
-        })
-        .collect();
-    let target_keys: std::collections::HashSet<String> =
-        targets.iter().map(|e| e.key.clone()).collect();
+    let is_target = |e: &crate::bibtex::Entry| {
+        want_keys
+            .as_ref()
+            .map(|w| w.contains(&e.key))
+            .unwrap_or(true)
+    };
     let mut taken: Vec<String> = ctx
         .db
         .entries
         .iter()
-        .filter(|e| !target_keys.contains(&e.key))
+        .filter(|e| !is_target(e))
         .map(|e| e.key.clone())
         .collect();
+    // by entry position, not key: duplicate keys stay distinct entries
+    let mut new_keys = BTreeMap::new();
     let mut renames = BTreeMap::new();
-    for e in &targets {
+    let mut cite_renames = BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, e) in ctx.db.entries.iter().enumerate() {
+        // `\cite{k}` means the first entry keyed `k`
+        let first = seen.insert(e.key.as_str());
+        if !is_target(e) {
+            continue;
+        }
         let base = crate::bibtex::make_key(e, &pattern);
-        let taken_fn = |k: &str| taken.iter().any(|t| t == k);
+        let taken_fn = |k: &str| taken.iter().any(|t| t.eq_ignore_ascii_case(k));
         let nk = crate::bibtex::unique_key(&base, &taken_fn);
+        if !crate::bibtex::valid_key(&nk) {
+            return Err(ApiError::unprocessable(format!(
+                "the pattern gives the key '{nk}', which may only use letters, digits and _ : . / + -"
+            )));
+        }
         taken.push(nk.clone());
         if nk != e.key {
-            renames.insert(e.key.clone(), nk);
+            renames.entry(e.key.clone()).or_insert_with(|| nk.clone());
+            if first && !e.key.is_empty() {
+                cite_renames.insert(e.key.clone(), nk.clone());
+            }
+            new_keys.insert(i, nk);
         }
     }
     if body
@@ -2773,21 +2968,11 @@ fn bib_regenerate_keys(app: &App, pid: &str, body: &Value) -> Result<Out, ApiErr
             json!({ "file": ctx.path, "renamed": renames, "pattern": pattern }),
         ));
     }
-    let mut text = ctx.db.text.clone();
-    for (old, nk) in &renames {
-        let cur = crate::bibtex::parse(&text);
-        if let Some(e) = cur.find(old) {
-            if let Ok(ne) = crate::bibtex::build_entry(&cur, &e.etype, nk, &e.as_dict(), Some(e)) {
-                if let Ok(t) = crate::bibtex::replace_entry(&cur, old, &ne) {
-                    text = t;
-                }
-            }
-        }
-    }
-    if !renames.is_empty() {
+    let text = crate::bibtex::rekey_entries(&ctx.db, &new_keys);
+    if !new_keys.is_empty() {
         bib_save(app, pid, &ctx.path, &text)?;
     }
-    let changed = if renames.is_empty()
+    let changed = if cite_renames.is_empty()
         || !body
             .get("rename_citations")
             .and_then(Value::as_bool)
@@ -2795,7 +2980,7 @@ fn bib_regenerate_keys(app: &App, pid: &str, body: &Value) -> Result<Out, ApiErr
     {
         json!({})
     } else {
-        bib_rename_in_tex(app, pid, &ctx.files, &renames)
+        bib_rename_in_tex(app, pid, &ctx.files, &cite_renames)
     };
     Ok(Out::ok(
         json!({ "file": ctx.path, "renamed": renames, "content": text, "changed_files": changed }),
@@ -2865,44 +3050,56 @@ fn bib_merge(app: &App, pid: &str, body: &Value) -> Result<Out, ApiError> {
 
 /// `GET /api/projects/{id}/bib/entries/{key}/fetch` — field-by-field diff with
 /// the online record.
-fn bib_fetch_entry(app: &App, pid: &str, key: &str) -> Result<Out, ApiError> {
-    let ctx = bib_load(app, pid, None, false)?;
+fn bib_fetch_entry(app: &App, pid: &str, key: &str, file: Option<&str>) -> Result<Out, ApiError> {
+    let ctx = bib_load(app, pid, file, false)?;
     let Some(e) = ctx.db.find(key) else {
         return Err(ApiError::not_found(&format!("no entry {key}")));
     };
     let doi = crate::bibtex::clean_doi(&e.get("doi"));
     let ax = crate::bibtex::arxiv_id(e);
+    let isbn: String = e
+        .get("isbn")
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, 'x' | 'X'))
+        .collect();
     let found = if !doi.is_empty() {
         crate::bibfetch::by_doi(&doi)
     } else if !ax.is_empty() {
         crate::bibfetch::by_arxiv(&ax)
+    } else if !isbn.is_empty() {
+        crate::bibfetch::by_isbn(&isbn)
     } else {
         return Err(ApiError::new(
             422,
-            "the entry has no DOI or arXiv id to look up",
+            "the entry has no DOI, arXiv id or ISBN to look up",
         ));
     };
     let items = found.map_err(|er| ApiError::new(502, er.0))?;
     let Some(first) = items.first() else {
         return Err(ApiError::new(404, "no online record found"));
     };
-    let online_fields = first["fields"].as_object().cloned().unwrap_or_default();
+    Ok(Out::ok(bib_fetch_diff(e, first)))
+}
+
+/// The fetch panel's shape: the online candidate and the fields it would
+/// change (`current` as in the file, `fetched` from the record).
+fn bib_fetch_diff(e: &crate::bibtex::Entry, online: &Value) -> Value {
     let mut diff: Vec<Value> = Vec::new();
-    for (k, online) in &online_fields {
-        let local = e.get(k);
-        let online_s = online.as_str().unwrap_or("");
-        if local.trim() == online_s.trim() {
+    for (k, v) in online["fields"].as_object().into_iter().flatten() {
+        let current = e.get(k);
+        let fetched = v.as_str().unwrap_or("");
+        if fetched.trim().is_empty() || current.trim() == fetched.trim() {
             continue;
         }
-        diff.push(json!({ "field": k, "local": local, "online": online_s }));
+        diff.push(json!({ "field": k, "current": current, "fetched": fetched }));
     }
-    Ok(Out::ok(json!({
-        "key": key,
-        "found": true,
-        "source": first["source"],
-        "fields": first["fields"],
+    json!({
+        "key": e.key,
+        "candidate": online,
+        "type": online["type"],
+        "current_type": e.etype,
         "diff": diff,
-    })))
+    })
 }
 
 fn summary_value(data: &[u8]) -> Result<Value, ApiError> {
@@ -3129,13 +3326,13 @@ fn ingest_err(e: &(dyn std::error::Error + 'static)) -> ApiError {
 }
 
 /// `POST /api/projects/import/markdown` — markdown → LaTeX project.
-fn import_markdown(app: &App, body: &Value) -> Result<Out, ApiError> {
+fn import_markdown(app: &App, body: &Value, user: Option<&str>) -> Result<Out, ApiError> {
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let markdown = body.get("markdown").and_then(Value::as_str).unwrap_or("");
     let files = crate::ingest::from_markdown(name, markdown)
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let st = ProjectStore::new(app.db.clone());
-    let project = st
+    let mut project = st
         .create(
             name,
             Some("markdown"),
@@ -3143,11 +3340,12 @@ fn import_markdown(app: &App, body: &Value) -> Result<Out, ApiError> {
             Some(&files_json(&files)),
         )
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    assign_owner(app, &mut project, user);
     Ok(Out::created(project))
 }
 
 /// `POST /api/projects/import/arxiv` — fetch + unpack an arXiv source bundle.
-fn import_arxiv(app: &App, body: &Value) -> Result<Out, ApiError> {
+fn import_arxiv(app: &App, body: &Value, user: Option<&str>) -> Result<Out, ApiError> {
     let arxiv_id = body.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
     let (max_bytes, max_files) = import_limits(app);
     let (norm, files, assets, main) = crate::ingest::from_arxiv(arxiv_id, max_bytes, max_files)
@@ -3161,13 +3359,15 @@ fn import_arxiv(app: &App, body: &Value) -> Result<Out, ApiError> {
             Some(&files_json(&files)),
         )
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let mut project = project;
+    assign_owner(app, &mut project, user);
     let pid = project["id"].as_str().unwrap().to_string();
     store_assets(app, &pid, &assets);
     Ok(Out::created(st.get(&pid).unwrap_or(project)))
 }
 
 /// `POST /api/projects/import/archive` — uploaded `.zip`/`.tar(.gz)`.
-fn import_archive(app: &App, body: &Value) -> Result<Out, ApiError> {
+fn import_archive(app: &App, body: &Value, user: Option<&str>) -> Result<Out, ApiError> {
     let mp = multipart(body).ok_or_else(|| ApiError::new(422, "multipart file required"))?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(mp.data_b64.as_deref().unwrap_or_default())
@@ -3190,6 +3390,8 @@ fn import_archive(app: &App, body: &Value) -> Result<Out, ApiError> {
             Some(&files_json(&files)),
         )
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let mut project = project;
+    assign_owner(app, &mut project, user);
     let pid = project["id"].as_str().unwrap().to_string();
     store_assets(app, &pid, &assets);
     Ok(Out::created(st.get(&pid).unwrap_or(project)))
@@ -3200,7 +3402,12 @@ fn preview_source(body: &Value) -> Result<Out, ApiError> {
     let source = body.get("source").and_then(Value::as_str).unwrap_or("");
     let options = ConvertOptions::from_payload(body.get("options"))
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    let (mut doc, mut report) = match tex2word_frontend::parser::parse_document(source, ".", None) {
+    service::check_source(source).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    // an empty directory, not the process's own, for `\input` to resolve in
+    let base = service::ScratchDir::new("tw-preview-");
+    let base = base.path().display().to_string();
+    let (mut doc, mut report) = match tex2word_frontend::parser::parse_document(source, &base, None)
+    {
         Ok((mut d, mut r)) => {
             tex2word_ir::crossref::resolve_crossrefs(&mut d, &mut r);
             (d, r)
@@ -3258,6 +3465,8 @@ fn preview_project(app: &App, project_id: &str, body: &Value) -> Result<Out, Api
             "main file '{main}' is not in the project"
         )));
     }
+    service::check_project_sources(&files, &BTreeMap::new(), &main)
+        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let mode = body.get("mode").and_then(Value::as_str).unwrap_or("full");
     let base_rev = body.get("base_rev").and_then(Value::as_u64);
     let csl = options
@@ -3455,20 +3664,34 @@ fn convert_project_common(
     Ok((files, assets, main, options, filename))
 }
 
-fn convert_project_sync(app: &App, project_id: &str, body: &Value) -> Result<Out, ApiError> {
+fn convert_project_sync(
+    app: &App,
+    project_id: &str,
+    body: &Value,
+    user: Option<&str>,
+) -> Result<Out, ApiError> {
     let (files, assets, main, options, filename) = convert_project_common(app, project_id, body)?;
     let (docx, report) = service::convert_project(&files, &main, &options, &assets)
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    Ok(convert_response_with(app, docx, filename, report))
+    Ok(convert_response_with(app, docx, filename, report, user))
 }
 
-fn convert_project_async(app: &App, project_id: &str, body: &Value) -> Result<Out, ApiError> {
+fn convert_project_async(
+    app: &App,
+    project_id: &str,
+    body: &Value,
+    user: Option<&str>,
+) -> Result<Out, ApiError> {
     let (files, assets, main, options, filename) = convert_project_common(app, project_id, body)?;
     let jobs = JobStore::new(app.db.clone());
     let job = jobs.create("convert_project", Some(project_id), &filename);
     let job_id = job["id"].as_str().unwrap().to_string();
     let db = app.db.clone();
     let worker_id = job_id.clone();
+    let owner = user.map(str::to_string);
+    if let Some(owner) = &owner {
+        jobs.set_owner(&job_id, owner);
+    }
     app.queue.submit(move || {
         let jobs = JobStore::new(db.clone());
         let store = ArtifactStore::new(db.clone());
@@ -3476,6 +3699,9 @@ fn convert_project_async(app: &App, project_id: &str, body: &Value) -> Result<Ou
         match service::convert_project(&files, &main, &options, &assets) {
             Ok((docx, report)) => {
                 let art = store.put(&docx, &filename, DOCX_MIME);
+                if let Some(owner) = &owner {
+                    store.set_owner(&art, owner);
+                }
                 jobs.set_done(&worker_id, &art, &report);
             }
             Err(e) => jobs.set_error(&worker_id, &e.to_string()),
@@ -4375,6 +4601,65 @@ mod tests {
     }
 
     #[test]
+    fn bib_key_renames_return_text_and_keep_entries_apart() {
+        let app = App::test_app();
+        let pid = store(&app).create("Keys", None, None, None).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let bib = "@misc{Smith2020a, author={Smith, A}, year={2020}, title={One}}\n\
+                   @misc{Smith2020, author={Smith, A}, year={2020}, title={Two}}\n";
+        app.workspace.write_text(&pid, "refs.bib", bib);
+        app.workspace
+            .write_text(&pid, "main.tex", "\\cite{Smith2020a} \\cite{Smith2020}");
+        let url = format!("/api/projects/{pid}/bib/keys");
+        let err = dispatch(&app, "POST", &url, json!({ "pattern": "[auth] [year]" })).unwrap_err();
+        assert_eq!(err.status, 422);
+        let Out::Json(v, 200) =
+            dispatch(&app, "POST", &url, json!({ "pattern": "[auth][year]" })).unwrap()
+        else {
+            panic!()
+        };
+        // the two entries swap their suffixes; the citations follow
+        assert_eq!(
+            v["changed_files"]["main.tex"],
+            "\\cite{Smith2020} \\cite{Smith2020a}"
+        );
+        let files = app.workspace.file_map(&pid).unwrap();
+        assert_eq!(files["main.tex"], "\\cite{Smith2020} \\cite{Smith2020a}");
+        let out = &files["refs.bib"];
+        assert!(out.starts_with("@misc{Smith2020, "), "{out}");
+        assert!(out.contains("\n@misc{Smith2020a, "), "{out}");
+    }
+
+    #[test]
+    fn bib_sources_match_what_the_references_manager_reads() {
+        let app = App::test_app();
+        let Out::Json(v, _) = dispatch(&app, "GET", "/api/bib/sources", Value::Null).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(v["online"], true);
+        assert!(v["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"].is_string() && s["search"].is_boolean() && s["enabled"] == true));
+        assert!(v["types"]["article"]["required"].is_array());
+        assert!(v["cleanups"].is_object());
+        assert!(v["scholar"]["url"].as_str().unwrap().contains("{q}"));
+        assert!(v["cite_commands"].is_array() && v["key_tokens"].is_array());
+        assert!(v["prefs"]["key_pattern"].is_string());
+        let e = crate::bibtex::parse("@misc{k, title={Old}}");
+        let out = bib_fetch_diff(
+            &e.entries[0],
+            &json!({ "type": "article", "fields": { "title": "New" } }),
+        );
+        assert_eq!(out["diff"][0]["current"], "Old");
+        assert_eq!(out["diff"][0]["fetched"], "New");
+    }
+
+    #[test]
     fn bib_routes_end_to_end() {
         let app = crate::App::test_app();
         let created = dispatch(
@@ -4423,8 +4708,11 @@ mod tests {
             &format!("/api/projects/{pid}/bib/entries"),
             json!({ "file": "refs.bib", "type": "article", "fields": fields }),
         )
-        .unwrap_err();
-        assert_eq!(e.status, 409);
+        .unwrap();
+        let Out::Json(body, status) = e else { panic!() };
+        assert_eq!(status, 409);
+        assert_eq!(body["detail"]["duplicates"][0]["key"], "vaswani2017");
+        assert_eq!(body["detail"]["duplicates"][0]["reason"], "same title");
         let added = dispatch(
             &app, "POST", &format!("/api/projects/{pid}/bib/entries"),
             json!({ "file": "refs.bib", "type": "article", "force": true, "generate_key": true,
@@ -4498,5 +4786,289 @@ mod tests {
         .unwrap();
         let Out::Json(ov2, _) = ov2 else { panic!() };
         assert_eq!(ov2["entries"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    fn json_of(out: Out) -> Value {
+        match out {
+            Out::Json(v, _) => v,
+            Out::Raw { .. } => panic!("expected JSON"),
+        }
+    }
+
+    /// An HTTP call signed in with `token`.
+    fn http(
+        app: &App,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Result<Value, ApiError> {
+        dispatch_with(app, method, path, body, Some(token)).map(json_of)
+    }
+
+    /// An app with accounts: the tokens of admin `alice` and user `bob`
+    /// (who logged in last).
+    fn accounts_app() -> (std::sync::Arc<App>, String, String) {
+        let app = App::test_app();
+        app.config.write().auth.enabled = true;
+        let login = |path: &str, name: &str| {
+            let body = json!({ "username": name, "password": "password123" });
+            json_of(dispatch(&app, "POST", path, body).unwrap())
+        };
+        let alice = login("/api/auth/register", "alice")["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body = json!({ "username": "bob", "password": "password123" });
+        http(&app, &alice, "POST", "/api/admin/users", body).unwrap();
+        let bob = login("/api/auth/login", "bob")["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (app, alice, bob)
+    }
+
+    fn new_project(app: &App, token: &str) -> String {
+        let body = json!({ "name": "p", "files": { "main.tex": "secret" } });
+        let p = http(app, token, "POST", "/api/projects", body).unwrap();
+        p["id"].as_str().unwrap().to_string()
+    }
+
+    fn content(app: &App, token: &str, pid: &str) -> String {
+        let p = http(
+            app,
+            token,
+            "GET",
+            &format!("/api/projects/{pid}"),
+            Value::Null,
+        )
+        .unwrap();
+        p["files"][0]["content"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn write_routes_refuse_paths_outside_the_project() {
+        let app = App::test_app();
+        let body = json!({ "name": "p", "files": { "main.tex": "x" } });
+        let p = json_of(dispatch(&app, "POST", "/api/projects", body).unwrap());
+        let pid = p["id"].as_str().unwrap();
+        for bad in ["%2Ftmp%2Fx.tex", "%2E%2E%2Fx.tex", ".git%2Fconfig"] {
+            let url = format!("/api/projects/{pid}/files/{bad}");
+            let err = dispatch(&app, "PUT", &url, json!({ "content": "x" })).unwrap_err();
+            assert_eq!(err.status, 422, "{bad}");
+            let url = format!("/api/projects/{pid}/assets/{bad}");
+            let mp = json!({ "__multipart": { "filename": "x", "data_b64": "eA==" } });
+            assert_eq!(dispatch(&app, "POST", &url, mp).unwrap_err().status, 422);
+        }
+        let body = json!({ "name": "q", "files": { "../x.tex": "x" } });
+        assert_eq!(
+            dispatch(&app, "POST", "/api/projects", body)
+                .unwrap_err()
+                .status,
+            422
+        );
+    }
+
+    #[test]
+    fn deleting_a_traversing_id_removes_nothing() {
+        let app = App::test_app();
+        let victim = std::env::temp_dir().join(format!("tw-victim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&victim).unwrap();
+        let id = victim.display().to_string().replace('/', "%2F");
+        let url = format!("/api/projects/{id}");
+        let err = dispatch(&app, "DELETE", &url, Value::Null).unwrap_err();
+        assert_eq!(err.status, 404);
+        assert!(victim.exists());
+        let _ = std::fs::remove_dir_all(victim);
+    }
+
+    #[test]
+    fn previews_and_conversions_cannot_read_outside_the_project() {
+        let app = App::test_app();
+        let source =
+            "\\documentclass{article}\\begin{document}\\input{/etc/hostname}\\end{document}";
+        for url in ["/api/preview", "/api/convert"] {
+            let err = dispatch(&app, "POST", url, json!({ "source": source })).unwrap_err();
+            assert!(err.detail.contains("illegal file path"), "{url}: {err}");
+        }
+        let body = json!({ "name": "p", "files": { "main.tex": source } });
+        let p = json_of(dispatch(&app, "POST", "/api/projects", body).unwrap());
+        let pid = p["id"].as_str().unwrap();
+        for tail in ["preview", "convert"] {
+            let url = format!("/api/projects/{pid}/{tail}");
+            let err = dispatch(&app, "POST", &url, json!({})).unwrap_err();
+            assert!(err.detail.contains("illegal file path"), "{tail}: {err}");
+        }
+    }
+
+    #[test]
+    fn deleting_a_message_returns_the_conversation_the_ui_redraws() {
+        let app = App::test_app();
+        let body = json!({ "name": "p", "files": { "main.tex": "x" } });
+        let p = json_of(dispatch(&app, "POST", "/api/projects", body).unwrap());
+        let url = format!("/api/projects/{}/conversations", p["id"].as_str().unwrap());
+        let conv = json_of(dispatch(&app, "POST", &url, json!({})).unwrap());
+        let cid = conv["id"].as_str().unwrap();
+        let chat = crate::chat::ChatStore { db: &app.db };
+        let msg = chat.add_message(cid, "user", "hi", None, None, None);
+        let mid = msg["id"].as_str().unwrap();
+        let url = format!("/api/conversations/{cid}/messages/{mid}");
+        let out = json_of(dispatch(&app, "DELETE", &url, Value::Null).unwrap());
+        assert_eq!(out["conversation"]["id"], conv["id"]);
+        assert_eq!(out["conversation"]["messages"], json!([]));
+    }
+
+    #[test]
+    fn http_needs_its_own_valid_token() {
+        let (app, _alice, bob) = accounts_app();
+        let me = "/api/auth/me";
+        for token in [None, Some("garbage")] {
+            for url in [me, "/api/projects"] {
+                let err = dispatch_with(&app, "GET", url, Value::Null, token).unwrap_err();
+                assert_eq!(err.status, 401, "{url} {token:?}");
+            }
+        }
+        assert!(http(&app, &bob, "GET", me, Value::Null).is_ok());
+        let url = format!("{me}?access_token={bob}");
+        assert!(dispatch_with(&app, "GET", &url, Value::Null, None).is_ok());
+        // the desktop has no header channel: the last login is the session
+        assert!(dispatch(&app, "GET", me, Value::Null).is_ok());
+        let url = format!("{me}?access_token=garbage");
+        assert_eq!(
+            dispatch(&app, "GET", &url, Value::Null).unwrap_err().status,
+            401
+        );
+    }
+
+    #[test]
+    fn new_and_imported_projects_belong_to_the_requester() {
+        let (app, alice, bob) = accounts_app();
+        // alice acts although bob logged in last
+        let pid = new_project(&app, &alice);
+        assert_eq!(store(&app).meta(&pid).unwrap()["owner"], "alice");
+
+        let body = json!({ "name": "imp", "markdown": "# hi" });
+        let p = http(&app, &bob, "POST", "/api/projects/import/markdown", body).unwrap();
+        assert_eq!(p["owner"], "bob");
+
+        let mut zip = Vec::new();
+        {
+            use std::io::Write;
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip));
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("main.tex", opts).unwrap();
+            w.write_all(b"\\documentclass{article}").unwrap();
+            w.finish().unwrap();
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(zip);
+        let body = json!({ "__multipart": { "filename": "a.zip", "data_b64": data } });
+        let p = http(&app, &bob, "POST", "/api/projects/import/archive", body).unwrap();
+        assert_eq!(p["owner"], "bob");
+
+        let list = http(&app, &bob, "GET", "/api/projects", Value::Null).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn accounts_only_reach_their_own_and_unowned_things() {
+        let (app, alice, bob) = accounts_app();
+        let pid = new_project(&app, &alice);
+        let url = format!("/api/projects/{pid}");
+        let conv = http(
+            &app,
+            &alice,
+            "POST",
+            &format!("{url}/conversations"),
+            json!({}),
+        )
+        .unwrap();
+        let cid = conv["id"].as_str().unwrap();
+        let job = http(
+            &app,
+            &alice,
+            "POST",
+            &format!("{url}/convert/async"),
+            json!({}),
+        )
+        .unwrap();
+        let source =
+            json!({ "source": "\\documentclass{article}\\begin{document}a\\end{document}" });
+        let art = http(&app, &alice, "POST", "/api/convert", source.clone()).unwrap();
+        let own_job = http(&app, &alice, "POST", "/api/convert/async", source).unwrap();
+
+        let theirs = [
+            ("GET", url.clone()),
+            ("DELETE", url.clone()),
+            ("GET", format!("{url}/files/main.tex/raw")),
+            ("PUT", format!("{url}/files/main.tex")),
+            ("GET", format!("/api/conversations/{cid}")),
+            ("GET", format!("/api/conversations/{cid}/export")),
+            (
+                "GET",
+                format!("/api/jobs/{}", job["job_id"].as_str().unwrap()),
+            ),
+            (
+                "GET",
+                format!("/api/jobs/{}", own_job["job_id"].as_str().unwrap()),
+            ),
+            (
+                "GET",
+                format!("/api/artifacts/{}", art["artifact_id"].as_str().unwrap()),
+            ),
+        ];
+        for (method, path) in &theirs {
+            let err = dispatch_with(&app, method, path, json!({}), Some(&bob)).unwrap_err();
+            assert_eq!(err.status, 404, "{method} {path}");
+        }
+        for (method, path) in theirs.iter().filter(|(m, _)| *m == "GET") {
+            assert!(
+                dispatch_with(&app, method, path, json!({}), Some(&alice)).is_ok(),
+                "{method} {path}"
+            );
+        }
+        let report = http(&app, &bob, "GET", "/api/coverage", Value::Null).unwrap();
+        assert!(report["rows"].as_array().unwrap().is_empty());
+        let settings = json!({ "proxy": { "enabled": false } });
+        let err = http(&app, &bob, "PUT", "/api/app/settings", settings).unwrap_err();
+        assert_eq!(err.status, 403);
+
+        // admins reach everything; a project without an owner stays reachable
+        let bobs = new_project(&app, &bob);
+        assert_eq!(content(&app, &alice, &bobs), "secret");
+        let owner = format!("/api/admin/projects/{pid}/owner");
+        http(&app, &alice, "PUT", &owner, json!({ "owner": null })).unwrap();
+        assert_eq!(content(&app, &bob, &pid), "secret");
+    }
+
+    #[test]
+    fn reassigning_an_owner_keeps_unsaved_edits() {
+        let (app, alice, bob) = accounts_app();
+        let pid = new_project(&app, &alice);
+        let file = format!("/api/projects/{pid}/files/main.tex");
+        http(&app, &alice, "PUT", &file, json!({ "content": "unsaved" })).unwrap();
+        let owner = format!("/api/admin/projects/{pid}/owner");
+        http(&app, &alice, "PUT", &owner, json!({ "owner": "bob" })).unwrap();
+        assert_eq!(content(&app, &bob, &pid), "unsaved");
+    }
+
+    #[test]
+    fn deleting_a_user_with_unsaved_edits_leaves_the_flush_working() {
+        let (app, alice, bob) = accounts_app();
+        let (theirs, mine) = (new_project(&app, &bob), new_project(&app, &alice));
+        for (token, pid) in [(&bob, &theirs), (&alice, &mine)] {
+            let file = format!("/api/projects/{pid}/files/main.tex");
+            http(&app, token, "PUT", &file, json!({ "content": "edit" })).unwrap();
+        }
+        let url = "/api/admin/users/bob?projects=delete";
+        http(&app, &alice, "DELETE", url, Value::Null).unwrap();
+        app.workspace.flush_all();
+        assert!(!app.workspace.exists(&theirs));
+        assert!(app.workspace.dirty_projects().is_empty());
+        assert_eq!(content(&app, &alice, &mine), "edit");
     }
 }

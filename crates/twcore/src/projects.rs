@@ -141,6 +141,10 @@ impl ProjectStore {
             return Err(ProjectError(format!("kind must be one of {:?}", KINDS)));
         }
         let main_path = main_path.unwrap_or("main.tex");
+        // checked before the project row exists, so a refusal leaves nothing
+        for path in files.into_iter().flat_map(|f| f.keys()) {
+            crate::safepath::check(path).map_err(ProjectError)?;
+        }
         let pid = new_id();
         let ts = now();
         let conn = self.conn();
@@ -338,6 +342,7 @@ impl ProjectStore {
         if path.is_empty() {
             return Err(ProjectError("file path is required".into()));
         }
+        crate::safepath::check(path).map_err(ProjectError)?;
         let ts = now();
         let conn = self.conn();
         let c = conn.lock();
@@ -373,6 +378,7 @@ impl ProjectStore {
         if path.is_empty() {
             return Err(ProjectError("file path is required".into()));
         }
+        crate::safepath::check(path).map_err(ProjectError)?;
         let ts = now();
         let conn = self.conn();
         let c = conn.lock();
@@ -535,10 +541,18 @@ pub fn pick_main(files: &std::collections::BTreeMap<String, String>) -> Option<S
         with_class
     };
     for preferred in ["main.tex", "ms.tex", "paper.tex"] {
-        for p in &pool {
-            if p.to_lowercase().ends_with(preferred) {
-                return Some((*p).to_string());
-            }
+        // the whole file name: `diagrams.tex` is not `ms.tex`
+        let hit = pool
+            .iter()
+            .filter(|p| {
+                p.rsplit('/')
+                    .next()
+                    .unwrap_or(p)
+                    .eq_ignore_ascii_case(preferred)
+            })
+            .min_by_key(|p| (p.matches('/').count(), **p));
+        if let Some(p) = hit {
+            return Some((*p).to_string());
         }
     }
     pool.iter()
@@ -627,6 +641,30 @@ mod tests {
             s.create("x", Some("bogus"), None, None).unwrap_err().0,
             "kind must be one of [\"arxiv\", \"markdown\", \"tex\"]"
         );
+    }
+
+    #[test]
+    fn unsafe_paths_are_refused() {
+        let s = store();
+        let mut files = Map::new();
+        files.insert("../x.tex".to_string(), json!("x"));
+        assert!(s.create("p", None, None, Some(&files)).is_err());
+        assert!(s.list().is_empty(), "no half-created project");
+        let p = s.create("p", None, None, None).unwrap();
+        let pid = p["id"].as_str().unwrap();
+        assert!(s.put_file(pid, "/etc/passwd", "x").is_err());
+        assert!(s.put_binary(pid, ".git/config", b"x").is_err());
+    }
+
+    #[test]
+    fn main_detection_uses_whole_file_names() {
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("article.tex".to_string(), "\\documentclass{article}".into());
+        files.insert(
+            "figs/diagrams.tex".to_string(),
+            "\\documentclass{standalone}".into(),
+        );
+        assert_eq!(pick_main(&files).unwrap(), "article.tex");
     }
 
     #[test]

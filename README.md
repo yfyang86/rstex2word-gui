@@ -3,7 +3,7 @@
 A desktop port of **Tex Word Studio** (upstream: `tex2word-gui`, Python +
 FastAPI + vanilla-JS SPA) as a Tauri v2 app with an **all-Rust backend**,
 embedding the [`tex2word` Rust crate](https://crates.io/crates/tex2word)
-(v2.0.0) as the LaTeX → Word engine. See [PLAN.md](PLAN.md) for the phase
+(v2.5.0) as the LaTeX → Word engine. See [PLAN.md](PLAN.md) for the phase
 roadmap and current status, [PORTING.md](PORTING.md) for every intentional
 deviation from upstream.
 

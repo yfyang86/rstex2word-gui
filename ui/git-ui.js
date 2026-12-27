@@ -23,6 +23,19 @@ const GitUI = (() => {
     return api(method, `/api/projects/${pid()}/git${path}`, body);
   }
 
+  // Pull and checkout rewrite the project on the server: save first (it would
+  // be left out, then re-saved stale), reload after.
+  async function rewrite(path, body) {
+    const id = pid();
+    if (!(await flushSaves())) throw new Error("save or resolve your unsaved changes first");
+    return holdSaves(async () => {
+      if (pid() !== id) return {};
+      const r = await api2("POST", path, body);
+      if (pid() === id && ((r.changed || []).length || (r.deleted || []).length)) await reloadProjectFiles();
+      return r;
+    });
+  }
+
   // ── tab plumbing ───────────────────────────────────────────────────────
   async function refresh() {
     if (!pid() || state.rtab !== "git") return;
@@ -188,7 +201,7 @@ const GitUI = (() => {
     body.querySelectorAll(".git-branch-pill[data-branch]").forEach((b) =>
       b.addEventListener("click", async () => {
         try {
-          await api2("POST", "/checkout", { branch: b.dataset.branch });
+          await rewrite("/checkout", { branch: b.dataset.branch });
           flash(`switched to ${b.dataset.branch}`);
           await refresh();
         } catch (e) { flash(e.message, true); }
@@ -229,6 +242,7 @@ const GitUI = (() => {
   async function commit() {
     if (!configured()) return;
     try {
+      if (!(await flushSaves())) throw new Error("save or resolve your unsaved changes first");
       const r = await api2("POST", "/commit", { message: $("#git-msg").value });
       flash(r.committed ? `committed ${r.rev}` : (r.note || "nothing to commit"), !r.committed);
       $("#git-msg").value = "";
@@ -238,7 +252,7 @@ const GitUI = (() => {
 
   async function sync(what) {
     try {
-      const r = await api2("POST", "/" + what);
+      const r = what === "pull" ? await rewrite("/pull") : await api2("POST", "/" + what);
       flash(`${what} ok`, false);
       await refresh();
     } catch (e) { flash(e.message, true); }

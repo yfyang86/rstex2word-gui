@@ -1262,10 +1262,10 @@ pub fn split_names(value: &str) -> Vec<String> {
         } else if c == '}' {
             depth -= 1;
         } else if depth == 0
-            && c == 'a'
-            && value[i..].to_lowercase().starts_with("and")
+            && b.get(i..i + 3)
+                .is_some_and(|w| w.iter().map(char::to_ascii_lowercase).eq("and".chars()))
             && (i == 0 || b[i - 1].is_whitespace())
-            && (i + 3 <= b.len() && (i + 3 == b.len() || b[i + 3].is_whitespace()))
+            && (i + 3 == b.len() || b[i + 3].is_whitespace())
         {
             out.push(b[last..i].iter().collect());
             last = i + 3;
@@ -1614,6 +1614,22 @@ fn capitalize_first(w: &str) -> String {
     }
 }
 
+/// The `[token]`s a key pattern understands, each optionally followed by
+/// `:lower`, `:upper` or `:capitalize`.
+pub const KEY_TOKENS: [&str; 11] = [
+    "auth",
+    "authors",
+    "authetal",
+    "auth.etal",
+    "authorsalpha",
+    "year",
+    "shortyear",
+    "veryshorttitle",
+    "shorttitle",
+    "title",
+    "camel",
+];
+
 pub fn make_key(e: &Entry, pattern: &str) -> String {
     let pat = if pattern.is_empty() {
         DEFAULT_KEY_PATTERN
@@ -1628,8 +1644,14 @@ pub fn make_key(e: &Entry, pattern: &str) -> String {
         if chars[i] == '[' {
             if let Some(close) = chars[i..].iter().position(|&c| c == ']') {
                 let token: String = chars[i + 1..i + close].iter().collect();
-                let v = key_field(e, &token);
-                out.push_str(&v);
+                let (name, modifier) = token.split_once(':').unwrap_or((&token, ""));
+                let v = key_field(e, name);
+                out.push_str(&match modifier {
+                    "lower" => v.to_lowercase(),
+                    "upper" => v.to_uppercase(),
+                    "capitalize" => capitalize_first(&v),
+                    _ => v,
+                });
                 i += close + 1;
                 continue;
             }
@@ -2247,7 +2269,8 @@ fn strip_tex_comments(src: &str) -> String {
         let c = b[i];
         if c == '%' && (i == 0 || b[i - 1] != '\\') {
             while i < b.len() && b[i] != '\n' {
-                out.push(' ');
+                // one space per byte, so offsets in the mask match `src`
+                out.extend(std::iter::repeat_n(' ', b[i].len_utf8()));
                 i += 1;
             }
             continue;
@@ -2290,44 +2313,64 @@ pub fn citations(files: &BTreeMap<String, String>) -> BTreeMap<String, Vec<(Stri
 
 /// Replace citation key `old` by `new` inside \cite-family commands.
 pub fn rename_citations(src: &str, old: &str, new: &str) -> (String, usize) {
+    rename_citations_map(src, &BibMap::from([(old.to_string(), new.to_string())]))
+}
+
+/// Apply every `old → new` citation key rename at once, so that renames which
+/// chain or swap (`a→b`, `b→a`) don't run into each other.
+pub fn rename_citations_map(src: &str, renames: &BibMap) -> (String, usize) {
+    // commands are found in the comment-free mask; offsets hold for `src`
     let mask = strip_tex_comments(src);
     let mut count = 0usize;
     let mut out = String::with_capacity(src.len());
     let mut last = 0usize;
-    if let Ok(ms) = cite_re().find_iter(src).collect::<Result<Vec<_>, _>>() {
-        for m in ms {
-            let (ms_, me) = (m.start(), m.end());
-            if mask.as_bytes().get(ms_) == Some(&b' ') && src.as_bytes().get(ms_) != Some(&b' ') {
-                continue; // inside a comment
+    for c in cite_re().captures_iter(&mask).flatten() {
+        let group = c.get(1).unwrap();
+        let mut offset = group.start();
+        for part in group.as_str().split(',') {
+            let key = part.trim();
+            if let Some(new) = renames.get(key) {
+                let at = offset + (part.len() - part.trim_start().len());
+                out.push_str(&src[last..at]);
+                out.push_str(new);
+                last = at + key.len();
+                count += 1;
             }
-            let whole = &src[ms_..me];
-            let brace = whole.rfind('{').unwrap_or(0);
-            let keys_str = &whole[brace + 1..whole.len().saturating_sub(1)];
-            let keys: Vec<String> = keys_str.split(',').map(|k| k.to_string()).collect();
-            let mut changed = false;
-            let keys: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    if k.trim() == old {
-                        changed = true;
-                        count += 1;
-                        k.replace(old, new)
-                    } else {
-                        k
-                    }
-                })
-                .collect();
-            if changed {
-                out.push_str(&src[last..ms_]);
-                out.push_str(&whole[..brace + 1]);
-                out.push_str(&keys.join(","));
-                out.push('}');
-                last = me;
-            }
+            offset += part.len() + 1;
         }
     }
     out.push_str(&src[last..]);
     (out, count)
+}
+
+/// Whether `key` uses only characters BibTeX/biber accept in a citation key.
+pub fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_:./+-".contains(c))
+}
+
+/// The file text with new citation keys for some entries (by position in
+/// `db.entries`). Only the key itself changes; entries with the same old key
+/// stay distinct, and nothing else is reformatted.
+pub fn rekey_entries(db: &Database, new_keys: &BTreeMap<usize, String>) -> String {
+    let mut text = db.text.clone();
+    // back to front, so earlier spans keep their offsets
+    for (i, key) in new_keys.iter().rev() {
+        let Some(e) = db.entries.get(*i) else {
+            continue;
+        };
+        let Some(open) = db.text[e.start..e.end].find(['{', '(']) else {
+            continue;
+        };
+        let after = &db.text[e.start + open + 1..e.end];
+        let at = e.start + open + 1 + (after.len() - after.trim_ascii_start().len());
+        if db.text[at..].starts_with(&e.key) {
+            text.replace_range(at..at + e.key.len(), key);
+        }
+    }
+    text
 }
 
 /// .bib files named by \bibliography / \addbibresource (resolved to paths).
@@ -2582,14 +2625,22 @@ pub fn bib_from_bbl_if_missing(files: &BibMap) -> Option<(String, String)> {
                 .filter(|n| !n.is_empty())
         })
         .map(|n| {
+            // `./refs` is common and means `refs`
+            let mut n = n.as_str();
+            while let Some(rest) = n.strip_prefix("./") {
+                n = rest;
+            }
             if n.to_lowercase().ends_with(".bib") {
-                n
+                n.to_string()
             } else {
                 format!("{n}.bib")
             }
         })
-        .unwrap_or_else(|| format!("{stem}.bib"));
-    Some((referenced, bbl_to_bib(bbl)))
+        // a name that would leave the project falls back to the .bbl's own
+        .filter(|n| crate::safepath::is_safe(n));
+    let name = referenced
+        .or_else(|| Some(format!("{stem}.bib")).filter(|n| crate::safepath::is_safe(n)))?;
+    Some((name, bbl_to_bib(bbl)))
 }
 
 #[cfg(test)]
@@ -2847,5 +2898,53 @@ No fields here at all.
         files.insert("main.tex".into(), "no bib command".into());
         let (path, _) = bib_from_bbl_if_missing(&files).unwrap();
         assert_eq!(path, "paper.bib");
+    }
+
+    #[test]
+    fn non_ascii_authors_split_without_panicking() {
+        assert_eq!(split_names("王小明 and 李雷"), ["王小明", "李雷"]);
+        assert_eq!(
+            split_names("Gödel, Kurt AND Turing, Alan"),
+            ["Gödel, Kurt", "Turing, Alan"]
+        );
+        assert_eq!(split_names("éa"), ["éa"]);
+    }
+
+    #[test]
+    fn renames_apply_at_once_and_skip_comments() {
+        let swap = BibMap::from([("a".into(), "b".into()), ("b".into(), "a".into())]);
+        let (out, n) = rename_citations_map("\\cite{a} \\cite{b, a}", &swap);
+        assert_eq!((out.as_str(), n), ("\\cite{b} \\cite{a, b}", 3));
+        // a non-ASCII comment used to shift the comment mask
+        let src = "% éééééééééé\n\\cite{old} a b % \\cite{old}\n\\cite{x,% ü old\n old}\n";
+        let (out, n) = rename_citations(src, "old", "new");
+        assert_eq!(n, 2, "{out}");
+        assert!(out.contains("\n\\cite{new} a b % \\cite{old}\n"), "{out}");
+        assert!(out.ends_with("\\cite{x,% ü old\n new}\n"), "{out}");
+    }
+
+    #[test]
+    fn key_pattern_modifiers() {
+        let db = parse("@misc{k, author={Smith, Ann}, year={2020}}");
+        assert_eq!(make_key(&db.entries[0], "[auth:lower][year]"), "smith2020");
+        assert_eq!(make_key(&db.entries[0], "[auth:upper]"), "SMITH");
+    }
+
+    #[test]
+    fn bbl_name_from_the_document_stays_inside_the_project() {
+        let bbl = "\\bibitem{k} A. Author, ``T,'' 2020.\n";
+        for (arg, want) in [
+            ("/tmp/pwn", "main.bib"),
+            ("../../x", "main.bib"),
+            (".git/x", "main.bib"),
+            ("./refs", "refs.bib"),
+            ("bib/refs.bib", "bib/refs.bib"),
+        ] {
+            let files = BibMap::from([
+                ("main.bbl".into(), bbl.into()),
+                ("main.tex".into(), format!("\\bibliography{{{arg}}}")),
+            ]);
+            assert_eq!(bib_from_bbl_if_missing(&files).unwrap().0, want, "{arg}");
+        }
     }
 }

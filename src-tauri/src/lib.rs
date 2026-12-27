@@ -194,7 +194,11 @@ pub fn run() {
                     .insert("Content-Type", HeaderValue::from_static("application/json"));
                 return resp;
             }
-            let detail = out.detail.unwrap_or_else(|| "not found".into());
+            let detail = match out.detail {
+                Some(serde_json::Value::String(s)) => s,
+                Some(other) => other.to_string(),
+                None => "not found".into(),
+            };
             let status = out.status.unwrap_or(404);
             Response::builder()
                 .status(status as u16)
@@ -206,9 +210,13 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             // durability on quit: flush the working set before exit so the
-            // DB matches what the user last saw (the auto-save thread is
-            // stopped by AutoSave::drop on process teardown).
-            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+            // DB matches what the user last saw. Cmd+Q and the macOS Quit
+            // menu item only deliver `Exit`, never `ExitRequested`, and the
+            // process ends without running destructors.
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
                 if let Some(state) = app.try_state::<std::sync::Arc<App>>() {
                     state.autosave.stop();
                     state.workspace.flush_all();

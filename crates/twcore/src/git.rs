@@ -10,13 +10,28 @@
 //! The Versions panel (snapshots) stays the built-in history; git adds the
 //! collaborative, cross-machine layer on top.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use crate::App;
+
+/// One lock per project: a status poll must not re-sync the worktree while a
+/// pull or checkout in it still has to be read back.
+fn repo_lock(pid: &str) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Default::default).lock();
+    locks.entry(pid.to_string()).or_default().clone()
+}
+
+/// Repository contents come from a remote: never let them create symlinks or
+/// name a program for git to run.
+const SAFE_CONFIG: [&str; 4] = ["-c", "core.symlinks=false", "-c", "core.fsmonitor=false"];
 
 /// The per-project repo directory, or None when git isn't usable.
 pub fn repo_dir(app: &App, pid: &str) -> Option<PathBuf> {
@@ -61,6 +76,7 @@ fn run_git_out(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(SAFE_CONFIG)
         .args(args)
         .envs(git_env())
         .output()
@@ -72,6 +88,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(SAFE_CONFIG)
         .args(args)
         .envs(git_env())
         .output()
@@ -84,66 +101,134 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<(bool, String), String> {
     Ok((out.status.success(), text.trim().to_string()))
 }
 
+/// The files `sync_worktree` put in the repo: path → (is_binary, bytes).
+type Synced = BTreeMap<String, (bool, Vec<u8>)>;
+
 /// Copy the project's current file set into the repo dir (text + binary),
 /// removing files that no longer exist in the project.
-fn sync_worktree(app: &App, pid: &str, dir: &Path) -> Result<(), String> {
+fn sync_worktree(app: &App, pid: &str, dir: &Path) -> Result<Synced, String> {
     let files = app
         .workspace
         .file_map(pid)
         .ok_or_else(|| "project not found".to_string())?;
     let assets = app.workspace.assets_vec(pid).unwrap_or_default();
-    for path in files.keys().chain(assets.keys()) {
-        // one safety net: no escapes out of the repo
-        if path.split('/').any(|seg| seg == ".." || seg.is_empty()) {
-            continue;
-        }
-        if let Some(parent) = dir.join(path).parent() {
+    let synced: Synced = files
+        .into_iter()
+        .map(|(p, t)| (p, (false, t.into_bytes())))
+        .chain(assets.into_iter().map(|(p, d)| (p, (true, d))))
+        // nothing may be written outside the repo, or into `.git`
+        .filter(|(p, _)| crate::safepath::is_safe(p))
+        .collect();
+    // drop files the project no longer has (but never touch .git) first, so
+    // a file that became a directory, or the reverse, is out of the way
+    let keep: HashSet<&str> = synced.keys().map(String::as_str).collect();
+    prune_extra(dir, dir, &keep)?;
+    for (path, (_, bytes)) in &synced {
+        let target = dir.join(path);
+        if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        std::fs::write(target, bytes).map_err(|e| e.to_string())?;
     }
-    for (path, content) in &files {
-        std::fs::write(dir.join(path), content).map_err(|e| e.to_string())?;
-    }
-    for (path, data) in &assets {
-        std::fs::write(dir.join(path), data).map_err(|e| e.to_string())?;
-    }
-    // drop files the project no longer has (but never touch .git)
-    let keep: std::collections::HashSet<String> =
-        files.keys().chain(assets.keys()).cloned().collect();
-    prune_extra(dir, dir, &keep)?;
-    Ok(())
+    Ok(synced)
 }
 
-fn prune_extra(
+/// Visit every file of the worktree as `(relative path, is a symlink, path)`.
+/// Symlinks are not followed.
+fn walk_worktree(
     root: &Path,
     dir: &Path,
-    keep: &std::collections::HashSet<String>,
+    visit: &mut dyn FnMut(String, bool, &Path),
 ) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
     for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
         let path = e.path();
-        if dir == root && name == ".git" {
+        if dir == root && e.file_name() == ".git" {
             continue;
         }
-        if path.is_dir() {
-            prune_extra(root, &path, keep)?;
-            if std::fs::read_dir(&path)
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(false)
-            {
-                let _ = std::fs::remove_dir(&path);
-            }
+        let kind = e.file_type().map_err(|e| e.to_string())?;
+        if kind.is_dir() {
+            walk_worktree(root, &path, visit)?;
         } else {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if !keep.contains(&rel) {
-                let _ = std::fs::remove_file(&path);
+            visit(rel, kind.is_symlink(), &path);
+        }
+    }
+    Ok(())
+}
+
+fn prune_extra(root: &Path, dir: &Path, keep: &HashSet<&str>) -> Result<(), String> {
+    walk_worktree(root, dir, &mut |rel, is_link, path| {
+        // a link left by an older checkout would redirect the next write
+        if is_link || !keep.contains(rel.as_str()) {
+            let _ = std::fs::remove_file(path);
+            let mut parent = path.parent();
+            while let Some(p) = parent.filter(|p| *p != root) {
+                if std::fs::remove_dir(p).is_err() {
+                    break; // not empty
+                }
+                parent = p.parent();
             }
         }
+    })
+}
+
+/// Bring what git changed in the worktree back into the project, returning the
+/// `(written, deleted)` paths. Without this the next sync would undo it.
+fn import_worktree(
+    app: &App,
+    pid: &str,
+    dir: &Path,
+    synced: &Synced,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut found = Vec::new();
+    walk_worktree(dir, dir, &mut |rel, is_link, path| {
+        if !is_link && crate::safepath::is_safe(&rel) {
+            found.push((rel, path.to_path_buf()));
+        }
+    })?;
+    let present: HashSet<&str> = found.iter().map(|(rel, _)| rel.as_str()).collect();
+    // deletions first, so a directory can take a file's place
+    let mut deleted = Vec::new();
+    for path in synced.keys().filter(|p| !present.contains(p.as_str())) {
+        app.workspace.delete(pid, path);
+        deleted.push(path.clone());
+    }
+    let mut written = Vec::new();
+    for (rel, path) in &found {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let old = synced.get(rel);
+        if old.is_some_and(|(_, b)| *b == bytes) {
+            continue;
+        }
+        let was_binary = old.is_some_and(|(binary, _)| *binary);
+        match std::str::from_utf8(&bytes) {
+            Ok(text) if !was_binary && !bytes.contains(&0) => {
+                app.workspace.write_text(pid, rel, text);
+            }
+            _ => {
+                app.workspace.write_blob(pid, rel, &bytes);
+            }
+        }
+        written.push(rel.clone());
+    }
+    app.workspace.flush(pid);
+    Ok((written, deleted))
+}
+
+/// Keep what git is about to overwrite recoverable from the Versions panel.
+fn checkpoint(app: &App, pid: &str, note: &str) -> Result<(), String> {
+    if app.workspace.hashes(pid).is_some_and(|h| !h.is_empty()) {
+        crate::snapshot::SnapshotStore::new(app.db.clone()).create(
+            &app.workspace,
+            pid,
+            "manual",
+            note,
+        )?;
     }
     Ok(())
 }
@@ -217,16 +302,20 @@ pub fn checkout(app: &App, pid: &str, branch: &str) -> Result<Value, String> {
     if !dir.join(".git").exists() {
         return Err("git is not configured for this project".into());
     }
-    sync_worktree(app, pid, &dir)?;
-    // refuse empty or path-y names
-    if branch.is_empty() || branch.contains("..") || branch.starts_with('/') {
+    // refuse empty, path-y or option-like names
+    if branch.is_empty() || branch.contains("..") || branch.starts_with(['/', '-']) {
         return Err("invalid branch name".into());
     }
-    let (ok, out) = run_git(&dir, &["checkout", branch])?;
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
+    checkpoint(app, pid, &format!("before git checkout {branch}"))?;
+    let synced = sync_worktree(app, pid, &dir)?;
+    let (ok, out) = run_git(&dir, &["checkout", branch, "--"])?;
     if !ok {
         return Err(out);
     }
-    Ok(json!({ "ok": true, "branch": branch }))
+    let (changed, deleted) = import_worktree(app, pid, &dir, &synced)?;
+    Ok(json!({ "ok": true, "branch": branch, "changed": changed, "deleted": deleted }))
 }
 
 /// `git checkout -b` — create and switch.
@@ -235,8 +324,13 @@ pub fn new_branch(app: &App, pid: &str, branch: &str, from: &str) -> Result<Valu
     if !dir.join(".git").exists() {
         return Err("git is not configured for this project".into());
     }
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
     sync_worktree(app, pid, &dir)?;
-    if branch.is_empty() || branch.contains("..") || branch.starts_with('/') || branch.contains(' ')
+    if branch.is_empty()
+        || branch.contains("..")
+        || branch.starts_with(['/', '-'])
+        || branch.contains(' ')
     {
         return Err("invalid branch name".into());
     }
@@ -275,6 +369,8 @@ pub fn init(app: &App, pid: &str, remote_url: &str) -> Result<Value, String> {
         }
         note = format!("origin → {remote_url}");
     }
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
     sync_worktree(app, pid, &dir)?;
     Ok(json!({ "configured": true, "note": note }))
 }
@@ -287,6 +383,8 @@ pub fn status(app: &App, pid: &str) -> Result<Value, String> {
     if !dir.join(".git").exists() {
         return Ok(json!({ "configured": false }));
     }
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
     sync_worktree(app, pid, &dir)?;
     // symbolic-ref works on unborn branches (no commits yet)
     let branch = run_git_out(&dir, &["symbolic-ref", "--short", "HEAD"])
@@ -358,6 +456,8 @@ pub fn commit(app: &App, pid: &str, message: &str) -> Result<Value, String> {
     if !dir.join(".git").exists() {
         return Err("git is not configured for this project".into());
     }
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
     sync_worktree(app, pid, &dir)?;
     let (ok, out) = run_git(&dir, &["add", "-A"])?;
     if !ok {
@@ -386,6 +486,8 @@ pub fn log(app: &App, pid: &str, limit: usize) -> Result<Value, String> {
     if !dir.join(".git").exists() {
         return Ok(json!({ "commits": [] }));
     }
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
     sync_worktree(app, pid, &dir)?;
     let (ok, out) = run_git(
         &dir,
@@ -423,11 +525,13 @@ pub fn blame(app: &App, pid: &str, path: &str) -> Result<Value, String> {
     if !dir.join(".git").exists() {
         return Err("git is not configured for this project".into());
     }
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
     sync_worktree(app, pid, &dir)?;
-    if !dir.join(path).exists() {
+    if !crate::safepath::is_safe(path) || !dir.join(path).exists() {
         return Ok(json!({ "lines": [] }));
     }
-    let (ok, out) = run_git(&dir, &["blame", "--porcelain", path])?;
+    let (ok, out) = run_git(&dir, &["blame", "--porcelain", "--", path])?;
     if !ok {
         return Err(out);
     }
@@ -508,6 +612,8 @@ pub fn gutter(app: &App, pid: &str, path: &str) -> Result<Value, String> {
     if !dir.join(".git").exists() {
         return Ok(json!({ "added": [], "modified": [] }));
     }
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
     sync_worktree(app, pid, &dir)?;
     let (ok, out) = run_git(&dir, &["diff", "-U0", "HEAD", "--", path])?;
     if !ok {
@@ -568,17 +674,35 @@ pub fn push_pull(app: &App, pid: &str, what: &str) -> Result<Value, String> {
     if !dir.join(".git").exists() {
         return Err("git is not configured for this project".into());
     }
-    sync_worktree(app, pid, &dir)?;
-    let args: Vec<String> = match what {
-        "push" => vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()],
-        _ => vec!["pull".into(), "origin".into(), "HEAD".into()],
-    };
-    let argrefs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (ok, out) = run_git(&dir, &argrefs)?;
+    let lock = repo_lock(pid);
+    let _guard = lock.lock();
+    if what == "push" {
+        sync_worktree(app, pid, &dir)?;
+        let (ok, out) = run_git(&dir, &["push", "-u", "origin", "HEAD"])?;
+        if !ok {
+            return Err(out);
+        }
+        return Ok(json!({ "ok": true, "output": out }));
+    }
+    checkpoint(app, pid, "before git pull")?;
+    let synced = sync_worktree(app, pid, &dir)?;
+    let (ok, out) = run_git(
+        &dir,
+        &["pull", "--no-rebase", "--no-edit", "origin", "HEAD"],
+    )?;
     if !ok {
+        // a half-done merge would later be committed with the remote's side
+        // silently dropped
+        if dir.join(".git").join("MERGE_HEAD").exists() {
+            let _ = run_git(&dir, &["merge", "--abort"]);
+            return Err(format!(
+                "pull stopped on a merge conflict; nothing was changed\n{out}"
+            ));
+        }
         return Err(out);
     }
-    Ok(json!({ "ok": true, "output": out }))
+    let (changed, deleted) = import_worktree(app, pid, &dir, &synced)?;
+    Ok(json!({ "ok": true, "output": out, "changed": changed, "deleted": deleted }))
 }
 
 #[cfg(test)]
@@ -703,9 +827,80 @@ mod tests {
         init(&app, &pid2, origin.to_str().unwrap()).unwrap();
         let pulled = push_pull(&app, &pid2, "pull").unwrap();
         assert_eq!(pulled["ok"], true, "{pulled}");
-        assert!(repo_dir(&app, &pid2).unwrap().join("main.tex").exists());
+        assert_eq!(
+            app.workspace.file_map(&pid2).unwrap()["main.tex"],
+            "hello\n"
+        );
         let log2 = log(&app, &pid2, 5).unwrap();
         assert_eq!(log2["commits"][0]["message"], "to origin");
+        // the pulled file survives the next sync + push
+        app.workspace.write_text(&pid2, "extra.tex", "from two\n");
+        commit(&app, &pid2, "second").unwrap();
+        push_pull(&app, &pid2, "push").unwrap();
+        let pulled = push_pull(&app, &pid, "pull").unwrap();
+        assert_eq!(pulled["changed"], json!(["extra.tex"]), "{pulled}");
+        let files = app.workspace.file_map(&pid).unwrap();
+        assert_eq!(files["main.tex"], "hello\n");
+        assert_eq!(files["extra.tex"], "from two\n");
+
+        // a conflicting pull changes nothing and leaves no half-done merge
+        app.workspace.write_text(&pid2, "main.tex", "theirs\n");
+        commit(&app, &pid2, "theirs").unwrap();
+        push_pull(&app, &pid2, "push").unwrap();
+        app.workspace.write_text(&pid, "main.tex", "ours\n");
+        commit(&app, &pid, "ours").unwrap();
+        let err = push_pull(&app, &pid, "pull").unwrap_err();
+        assert!(err.contains("merge conflict"), "{err}");
+        assert_eq!(app.workspace.file_map(&pid).unwrap()["main.tex"], "ours\n");
+        assert!(!repo_dir(&app, &pid)
+            .unwrap()
+            .join(".git/MERGE_HEAD")
+            .exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn checkout_updates_the_project() {
+        let app = crate::App::test_app();
+        let pid = proj(&app, "git-switch");
+        init(&app, &pid, "").unwrap();
+        app.workspace.write_text(&pid, "main.tex", "on main\n");
+        commit(&app, &pid, "main").unwrap();
+        new_branch(&app, &pid, "draft", "").unwrap();
+        app.workspace.write_text(&pid, "main.tex", "on draft\n");
+        app.workspace.write_text(&pid, "ch/new.tex", "draft only\n");
+        app.workspace.write_blob(&pid, "fig.png", &[0, 159, 1]);
+        commit(&app, &pid, "draft").unwrap();
+
+        checkout(&app, &pid, "main").unwrap();
+        let files = app.workspace.file_map(&pid).unwrap();
+        assert_eq!(files["main.tex"], "on main\n");
+        assert!(!files.contains_key("ch/new.tex"));
+        checkout(&app, &pid, "draft").unwrap();
+        assert_eq!(
+            app.workspace.file_map(&pid).unwrap()["ch/new.tex"],
+            "draft only\n"
+        );
+        assert_eq!(
+            app.workspace.file(&pid, "fig.png").unwrap(),
+            Some((true, vec![0, 159, 1]))
+        );
+        assert!(checkout(&app, &pid, "--orphan=x").is_err());
+    }
+
+    #[test]
+    fn sync_never_writes_outside_the_worktree_or_into_git() {
+        let app = crate::App::test_app();
+        let pid = proj(&app, "git-paths");
+        init(&app, &pid, "").unwrap();
+        let victim = std::env::temp_dir().join(format!("tw-git-{}", uuid::Uuid::new_v4()));
+        app.workspace
+            .write_text(&pid, victim.to_str().unwrap(), "x");
+        app.workspace.write_text(&pid, ".git/config", "[broken");
+        app.workspace.write_text(&pid, "ok.tex", "fine");
+        commit(&app, &pid, "c").unwrap();
+        assert!(!victim.exists());
+        assert!(repo_dir(&app, &pid).unwrap().join("ok.tex").exists());
+        assert_eq!(status(&app, &pid).unwrap()["configured"], true);
     }
 }

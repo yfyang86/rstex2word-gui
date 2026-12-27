@@ -85,10 +85,14 @@ async function loadSkills() {
 async function loadConversation() {
   AS.conv = null; AS.convs = [];
   if (!state.project) return asRender();
+  const pid = state.project.id;
+  let convs = [], conv = null;
   try {
-    AS.convs = await api("GET", `/api/projects/${state.project.id}/conversations`);
-    if (AS.convs.length) AS.conv = await api("GET", `/api/conversations/${AS.convs[0].id}`);
+    convs = await api("GET", `/api/projects/${pid}/conversations`);
+    if (convs.length) conv = await api("GET", `/api/conversations/${convs[0].id}`);
   } catch { /* leave empty */ }
+  if (!state.project || state.project.id !== pid) return;  // switched project meanwhile
+  AS.convs = convs; AS.conv = conv;
   asApplySession();
   asRender();
 }
@@ -629,7 +633,19 @@ function asStop() {
   if (AS.running) AS.running.controller.abort();
 }
 
+// The desktop IPC has no streaming: one call returns every event at once.
+// Stop only abandons the wait.
+async function asCall(url, payload, controller, onEvent, onError) {
+  const stopped = new Promise((resolve) => controller.signal.addEventListener("abort", () => resolve(null), { once: true }));
+  let data;
+  try { data = await Promise.race([api("POST", url, payload), stopped]); }
+  catch (e) { if (!controller.signal.aborted) onError(e.message); return; }
+  if (controller.signal.aborted) return;
+  for (const ev of (data && data.__sse) || []) onEvent(ev);
+}
+
 async function asStream(url, payload, controller, onEvent, onError) {
+  if (TW.tauri) return asCall(url, payload, controller, onEvent, onError);
   let res;
   try {
     res = await fetch(url, {
@@ -785,6 +801,7 @@ async function asActOnChanges(i, action, path) {
   m.meta.changes = r.changes;
   for (const w of r.written || []) {
     state.contents[w.path] = w.content;
+    state.unsaved.delete(w.path);
     if (!(state.files || []).some((f) => f.path === w.path)) state.files.push({ path: w.path, is_binary: false, size: w.content.length });
     if (w.path === state.activeFile) {
       const ta = $("#source");
@@ -810,9 +827,10 @@ async function asForceApply(m, path) {
   const c = m.meta.changes.find((x) => x.path === path);
   if (!c) return;
   try {
-    await api("PUT", `/api/projects/${state.project.id}/files/${path}`, { content: c.after });
+    await api("PUT", fileUrl(path), { content: c.after });
   } catch (e) { alert(e.message); return; }
   state.contents[path] = c.after;
+  state.unsaved.delete(path);
   if (path === state.activeFile) { $("#source").value = c.after; updateHighlight(); setDirty(false); }
   c.before = c.after;   // now matches the project, so the server records it as applied
   await api("POST", `/api/conversations/${AS.conv.id}/messages/${m.id}/changes`, { action: "apply", paths: [path] })
@@ -972,12 +990,17 @@ async function asConvAction(id, act) {
 }
 
 async function asExport(id, title) {
+  const name = (title || "chat").replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) + ".md";
+  if (TW.tauri) {
+    try { await TW.download(`/api/conversations/${id}/export`, name); } catch (e) { alert(e.message || e); }
+    return;
+  }
   let res;
   try { res = await fetch(`/api/conversations/${id}/export`, { headers: authHeaders() }); } catch (e) { alert(e.message); return; }
   if (!res.ok) { alert(`Export failed (${res.status})`); return; }
   const a = document.createElement("a");
   a.href = URL.createObjectURL(await res.blob());
-  a.download = (title || "chat").replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) + ".md";
+  a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
@@ -1037,7 +1060,7 @@ function asProvidersView() {
     SET.sel = AS.providers.some((p) => p.name === inUse) ? inUse : AS.providers[0] ? AS.providers[0].name : "__new";
   }
   const list = AS.providers.map((p) => `<button class="as-li${p.name === SET.sel ? " active" : ""}" data-pick="${esc(p.name)}">
-      <span class="as-dot ${p.has_key ? "ok" : "off"}" title="${p.has_key ? "API key set" : "no API key"}"></span>
+      <span class="as-dot ${p.has_key ? "ok" : "off"}" title="${p.needs_key === false ? "no key needed" : p.has_key ? "API key set" : "no API key"}"></span>
       <span class="as-li-main"><b>${esc(p.name)}</b><span>${esc(p.type === "claude" ? "Anthropic" : "OpenAI-compatible")} · ${p.models.length} model${p.models.length === 1 ? "" : "s"}${p.source === "config" ? " · config.toml" : ""}</span></span></button>`).join("");
   const presets = AS.presets.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join("");
   const def = AS.providers.filter((p) => p.models.length).map((p) => `<optgroup label="${esc(p.name)}">` +
@@ -1056,6 +1079,7 @@ function asProviderForm() {
   const keyState = p.key_from === "stored" ? `A key is stored (encrypted)${p.key_hint ? ` · ends in <code>${esc(p.key_hint)}</code>` : ""}.`
     : p.key_from === "env" ? `Using the key in the environment variable <code>${esc(p.api_key_env || "")}</code>.`
     : false && p.key_from === "config" ? "Using the key written in config.toml."
+    : p.needs_key === false ? "No key needed."
     : '<span class="as-warn">No API key yet.</span>';
   const remote = AS.remoteModels[p.name] || [];
   const chips = (p.models || []).map((m) => `<span class="as-mchip">${esc(m)}<button data-rm-model="${esc(m)}" title="Remove" aria-label="Remove ${esc(m)}">${AS_ICON.x}</button></span>`).join("");

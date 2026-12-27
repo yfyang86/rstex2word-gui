@@ -28,19 +28,14 @@ const BIB_ICON = {
 const bq = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 async function bibApi(method, path, body) {
-  const opts = { method, headers: { ...authHeaders() } };
-  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
-  const r = await fetch(path, opts);
-  if (r.status === 401) handleUnauthorized();
-  if (r.status === 204) return null;
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const d = j.detail;
-    const err = new Error(typeof d === "string" ? d : (d && d.message) || `${method} ${path} failed (${r.status})`);
-    err.status = r.status; err.detail = d;
-    throw err;
+  try {
+    return await TW.call(method, path, body);      // bridge.js: Tauri IPC or fetch
+  } catch (e) {
+    if (e.status === 401) handleUnauthorized();
+    const d = e.detail;
+    if (d && typeof d === "object") e.message = d.message || `${method} ${path} failed (${e.status})`;
+    throw e;
   }
-  return j;
 }
 
 const bibProject = () => state.project && state.project.id;
@@ -57,6 +52,7 @@ async function bibSyncEditor() {
 function bibApplyContent(path, content) {
   if (content == null || !path) return;
   state.contents[path] = content;
+  state.unsaved.delete(path);
   if (!fileMeta(path)) {
     state.files.push({ path, is_binary: false, size: content.length });
     renderFiles();
@@ -171,7 +167,7 @@ async function bibCreateFile(path) {
   path = (path || "refs.bib").trim();
   if (!/\.bib$/i.test(path)) path += ".bib";
   if (fileMeta(path)) return path;
-  await api("PUT", `/api/projects/${bibProject()}/files/${path}`, { content: "" });
+  await api("PUT", fileUrl(path), { content: "" });
   bibApplyContent(path, "");
   return path;
 }
@@ -189,7 +185,7 @@ async function bibAddToMain(path) {
   if (usesBiblatex) out = src.replace(/\\begin\{document\}/, `${line}\n\\begin{document}`);
   else if (/\\end\{document\}/.test(src)) out = src.replace(/\\end\{document\}/, `${line}\n\\end{document}`);
   else out = src + `\n${line}\n`;
-  await api("PUT", `/api/projects/${bibProject()}/files/${main}`, { content: out });
+  await api("PUT", fileUrl(main), { content: out });
   bibApplyContent(main, out);
   await bibLoad(path);
 }

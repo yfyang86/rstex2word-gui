@@ -2,7 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const { _pure } = require("../../ui/find.js");
-const { buildRe, computeMatches, expandReplacement, escapeRe } = _pure;
+const { buildRe, computeMatches, expandReplacement, escapeRe, replaceMatches } = _pure;
 
 test("plain text: case and whole-word options", () => {
   const text = "Foo foo food FOO";
@@ -55,4 +55,14 @@ test("match cap holds for pathological input", () => {
   const re = buildRe("a", { regex: true }).re;
   const ms = computeMatches("a".repeat(50_000), re);
   assert.equal(ms.length, 5000);   // MAX_MATCHES clamp
+});
+
+test("replace all honours whole word and match case; plain text is literal", () => {
+  const text = "cat Cat category concatenate";
+  const word = buildRe("cat", { wholeWord: true }).re;
+  assert.equal(replaceMatches(text, word, "dog", false), "dog dog category concatenate");
+  const both = buildRe("cat", { wholeWord: true, caseSensitive: true }).re;
+  assert.equal(replaceMatches(text, both, "$&1", false), "$&1 Cat category concatenate");
+  const re = buildRe("c(a)t", { regex: true, caseSensitive: true }).re;
+  assert.equal(replaceMatches("cat", re, "$1$1", true), "aa");
 });

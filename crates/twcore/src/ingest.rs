@@ -132,7 +132,6 @@ fn render_markdown_body(protected: &str) -> String {
     let mut table_aligns: Vec<char> = Vec::new();
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut table_cells: Vec<String> = Vec::new();
-    let mut in_table_head = false;
     let mut in_code_block = false; // verbatim content stays raw (no escaping)
 
     macro_rules! flush_inline {
@@ -145,6 +144,15 @@ fn render_markdown_body(protected: &str) -> String {
     }
 
     for ev in parser {
+        // a block opening inside a tight list item must not overtake the
+        // item's own text, which is still in the inline buffer
+        if matches!(
+            ev,
+            Event::Start(Tag::List(_) | Tag::CodeBlock(_) | Tag::BlockQuote(_))
+        ) && !inline.last().unwrap().trim().is_empty()
+        {
+            flush_inline!("\n");
+        }
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {}
@@ -192,7 +200,6 @@ fn render_markdown_body(protected: &str) -> String {
                         .collect();
                     table_rows.clear();
                 }
-                Tag::TableHead => in_table_head = true,
                 Tag::TableRow => table_cells.clear(),
                 Tag::TableCell => {}
                 _ => {}
@@ -218,7 +225,9 @@ fn render_markdown_body(protected: &str) -> String {
                     let t = buf.trim().to_string();
                     buf.clear();
                     out.push_str(&t);
-                    out.push('\n');
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
                 }
                 TagEnd::BlockQuote(_) => out.push_str("\\end{quote}\n\n"),
                 TagEnd::CodeBlock => {
@@ -251,7 +260,8 @@ fn render_markdown_body(protected: &str) -> String {
                     }
                     out.push_str("\\hline\n\\end{tabular}\n\\end{center}\n\n");
                 }
-                TagEnd::TableHead => in_table_head = false,
+                // the header's cells have no TableRow of their own
+                TagEnd::TableHead => table_rows.push(std::mem::take(&mut table_cells)),
                 TagEnd::TableRow => {
                     table_rows.push(std::mem::take(&mut table_cells));
                 }
@@ -348,45 +358,166 @@ fn ext_of(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Extract one member stream into (text, assets) with budget checks.
-fn take_member(
-    name: &str,
-    bytes: Vec<u8>,
-    text: &mut BTreeMap<String, String>,
-    assets: &mut BTreeMap<String, Vec<u8>>,
-    used: &mut u64,
+fn too_large(max_bytes: u64) -> IngestTooLarge {
+    IngestTooLarge(format!(
+        "extracted archive exceeds {} MB (raise `[import] max_archive_mb`)",
+        max_bytes / (1024 * 1024)
+    ))
+}
+
+/// The files kept from an archive, with the size/count budgets applied
+/// *while* reading, so a decompression bomb is never held in memory.
+struct Members {
+    text: BTreeMap<String, String>,
+    assets: BTreeMap<String, Vec<u8>>,
+    used: u64,
+    count: u64,
     max_bytes: u64,
-    count: &mut u64,
     max_files: u64,
-) -> Result<(), IngestTooLarge> {
-    let Some(safe) = safe_name(name) else {
-        return Ok(());
-    };
-    let ext = ext_of(&safe);
-    let is_text = TEXT_EXT.contains(&ext.as_str()) || ext == TEXT_EXT_TXT;
-    let is_asset = ASSET_EXT.contains(&ext.as_str());
-    if !is_text && !is_asset {
-        return Ok(()); // anything else dropped
+}
+
+impl Members {
+    fn new(max_bytes: u64, max_files: u64) -> Members {
+        Members {
+            text: BTreeMap::new(),
+            assets: BTreeMap::new(),
+            used: 0,
+            count: 0,
+            max_bytes,
+            max_files,
+        }
     }
-    *count += 1;
-    if *count > max_files {
-        return Err(IngestTooLarge(format!(
-            "archive has more than {max_files} files (raise `[import] max_archive_files`)"
-        )));
+
+    /// Read one member if it is a kind we keep; anything else is left unread.
+    fn take(&mut self, name: &str, reader: impl Read) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(safe) = safe_name(name).filter(|s| crate::safepath::is_safe(s)) else {
+            return Ok(());
+        };
+        let ext = ext_of(&safe);
+        let is_text = TEXT_EXT.contains(&ext.as_str()) || ext == TEXT_EXT_TXT;
+        let is_asset = ASSET_EXT.contains(&ext.as_str());
+        if !is_text && !is_asset {
+            return Ok(()); // anything else dropped
+        }
+        self.count += 1;
+        if self.count > self.max_files {
+            return Err(IngestTooLarge(format!(
+                "archive has more than {} files (raise `[import] max_archive_files`)",
+                self.max_files
+            ))
+            .into());
+        }
+        // one byte past the budget is enough to know it is exceeded
+        let left = self.max_bytes.saturating_sub(self.used);
+        let mut bytes = Vec::new();
+        reader
+            .take(left.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > left {
+            return Err(too_large(self.max_bytes).into());
+        }
+        self.used += bytes.len() as u64;
+        if is_text {
+            self.text
+                .insert(safe, String::from_utf8_lossy(&bytes).into_owned());
+        } else {
+            self.assets.insert(safe, bytes);
+        }
+        Ok(())
     }
-    *used += bytes.len() as u64;
-    if *used > max_bytes {
-        return Err(IngestTooLarge(format!(
-            "extracted archive exceeds {} MB (raise `[import] max_archive_mb`)",
-            max_bytes / (1024 * 1024)
-        )));
+
+    fn finish(mut self) -> (BTreeMap<String, String>, BTreeMap<String, Vec<u8>>) {
+        strip_common_prefix(&mut self.text, &mut self.assets);
+        (self.text, self.assets)
     }
-    if is_text {
-        text.insert(safe, String::from_utf8_lossy(&bytes).into_owned());
-    } else {
-        assets.insert(safe, bytes);
+}
+
+/// Bounds a whole decompressed stream, including what the tar reader buffers
+/// itself (long-name records) and members we skip over.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    hit: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 && !buf.is_empty() {
+            self.hit.set(true);
+            return Err(std::io::Error::other("decompressed stream too large"));
+        }
+        let max = buf.len().min(self.left.try_into().unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..max])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Whether `block` is a tar header, judged by its checksum (which old
+/// pre-`ustar` tars carry too).
+fn is_tar_header(block: &[u8]) -> bool {
+    if block.len() < 512 {
+        return false;
+    }
+    let stored = std::str::from_utf8(&block[148..156])
+        .ok()
+        .map(|s| s.trim_matches(|c: char| c == '\0' || c == ' '))
+        .and_then(|s| u64::from_str_radix(s, 8).ok());
+    let sum: u64 = block[..512]
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if (148..156).contains(&i) {
+                32
+            } else {
+                *b as u64
+            }
+        })
+        .sum();
+    stored == Some(sum)
+}
+
+fn take_tar(reader: impl Read, m: &mut Members) -> Result<(), Box<dyn std::error::Error>> {
+    let mut archive = tar::Archive::new(reader);
+    for e in archive.entries()? {
+        let e = e?;
+        let kind = e.header().entry_type();
+        // directories, links and devices carry no file content of their own
+        if !(kind.is_file() || kind.is_gnu_sparse()) {
+            continue;
+        }
+        // `path()` applies GNU / PAX long names, the raw header does not
+        let name = e.path()?.display().to_string();
+        m.take(&name, e)?;
     }
     Ok(())
+}
+
+/// A decompressed gzip / bzip2 stream: a tarball, or one `.tex` file.
+fn take_compressed(decoder: impl Read, m: &mut Members) -> Result<(), Box<dyn std::error::Error>> {
+    let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+    let cap = m.max_bytes.saturating_mul(4).saturating_add(64 << 20);
+    let mut stream = Capped {
+        inner: decoder,
+        left: cap,
+        hit: hit.clone(),
+    };
+    let mut head = Vec::new();
+    (&mut stream).take(512).read_to_end(&mut head)?;
+    let is_tar = is_tar_header(&head);
+    let not_latex = head.starts_with(b"%PDF") || head.starts_with(b"%!PS");
+    let body = std::io::Cursor::new(head).chain(stream);
+    let result = if is_tar {
+        take_tar(body, m)
+    } else if not_latex {
+        Err(IngestError("the download is not LaTeX source".into()).into())
+    } else {
+        m.take("main.tex", body)
+    };
+    match result {
+        Err(_) if hit.get() => Err(too_large(m.max_bytes).into()),
+        other => other,
+    }
 }
 
 /// Strip a single shared top-level folder (upstream `_strip_common_prefix`).
@@ -419,153 +550,38 @@ fn strip_common_prefix(
 }
 
 /// Extract a `.zip` / `.tar(.gz|.bz2)` / single-file `.gz` archive into
-/// `(text files, binary assets)` — a port of `_extract_members`.
+/// `(text files, binary assets)` — a port of `_extract_members`. The format
+/// is told by its magic bytes, not by trying decoders in turn.
 pub fn extract_members(
     data: &[u8],
     max_bytes: u64,
     max_files: u64,
 ) -> Result<(BTreeMap<String, String>, BTreeMap<String, Vec<u8>>), Box<dyn std::error::Error>> {
-    let mut text = BTreeMap::new();
-    let mut assets = BTreeMap::new();
-    let mut used = 0u64;
-    let mut count = 0u64;
-
-    let is_zip = data.len() >= 4 && &data[..2] == b"PK";
-    if is_zip {
-        let cursor = std::io::Cursor::new(data.to_vec());
-        let mut zip = zip::ZipArchive::new(cursor)?;
+    let mut m = Members::new(max_bytes, max_files);
+    if data.starts_with(b"PK") && data.len() >= 4 {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data))?;
         for i in 0..zip.len() {
-            let mut f = zip.by_index(i)?;
-            if f.is_dir() || f.size() as u64 + used > max_bytes {
-                if f.size() as u64 + used > max_bytes {
-                    return Err(IngestTooLarge(format!(
-                        "extracted archive exceeds {} MB (raise `[import] max_archive_mb`)",
-                        max_bytes / (1024 * 1024)
-                    ))
-                    .into());
-                }
+            let f = zip.by_index(i)?;
+            if f.is_dir() {
                 continue;
+            }
+            // the declared size is only a hint; `take` enforces the real one
+            if f.size().saturating_add(m.used) > max_bytes {
+                return Err(too_large(max_bytes).into());
             }
             let name = f.name().to_string();
-            let mut buf = Vec::with_capacity(f.size() as usize);
-            f.read_to_end(&mut buf)?;
-            take_member(
-                &name,
-                buf,
-                &mut text,
-                &mut assets,
-                &mut used,
-                max_bytes,
-                &mut count,
-                max_files,
-            )?;
+            m.take(&name, f)?;
         }
-        strip_common_prefix(&mut text, &mut assets);
-        return Ok((text, assets));
+    } else if data.starts_with(&[0x1f, 0x8b]) {
+        take_compressed(flate2::read::GzDecoder::new(data), &mut m)?;
+    } else if data.starts_with(b"BZh") {
+        take_compressed(bzip2::read::BzDecoder::new(data), &mut m)?;
+    } else if is_tar_header(data) {
+        take_tar(data, &mut m)?;
+    } else {
+        return Err("not a zip, tar, or gzip archive".into());
     }
-
-    // tar with optional compression
-    let cursor = std::io::Cursor::new(data.to_vec());
-    let gz = flate2::read::GzDecoder::new(cursor);
-    if gz.header().is_some() {
-        let mut entries = tar::Archive::new(gz);
-        entries.set_unpack_xattrs(false);
-        for e in entries.entries()? {
-            let mut e = e?;
-            if e.header().entry_type().is_dir() {
-                continue;
-            }
-            let name = e.header().path()?.display().to_string();
-            let mut buf = Vec::new();
-            e.read_to_end(&mut buf)?;
-            take_member(
-                &name,
-                buf,
-                &mut text,
-                &mut assets,
-                &mut used,
-                max_bytes,
-                &mut count,
-                max_files,
-            )?;
-        }
-        strip_common_prefix(&mut text, &mut assets);
-        return Ok((text, assets));
-    }
-    let cursor = std::io::Cursor::new(data.to_vec());
-    let bz = bzip2::read::BzDecoder::new(cursor);
-    if let Ok(mut entries) = tar::Archive::new(bz).entries() {
-        let mut any = false;
-        for e in entries.by_ref() {
-            any = true;
-            let mut e = e?;
-            if e.header().entry_type().is_dir() {
-                continue;
-            }
-            let name = e.header().path()?.display().to_string();
-            let mut buf = Vec::new();
-            e.read_to_end(&mut buf)?;
-            take_member(
-                &name,
-                buf,
-                &mut text,
-                &mut assets,
-                &mut used,
-                max_bytes,
-                &mut count,
-                max_files,
-            )?;
-        }
-        if any {
-            strip_common_prefix(&mut text, &mut assets);
-            return Ok((text, assets));
-        }
-    }
-    // plain tar
-    let cursor = std::io::Cursor::new(data.to_vec());
-    let mut entries = tar::Archive::new(cursor);
-    let mut any = false;
-    for e in entries.entries()? {
-        any = true;
-        let mut e = e?;
-        if e.header().entry_type().is_dir() {
-            continue;
-        }
-        let name = e.header().path()?.display().to_string();
-        let mut buf = Vec::new();
-        e.read_to_end(&mut buf)?;
-        take_member(
-            &name,
-            buf,
-            &mut text,
-            &mut assets,
-            &mut used,
-            max_bytes,
-            &mut count,
-            max_files,
-        )?;
-    }
-    if any {
-        strip_common_prefix(&mut text, &mut assets);
-        return Ok((text, assets));
-    }
-    // a single gzipped .tex
-    let mut gz = flate2::read::GzDecoder::new(std::io::Cursor::new(data.to_vec()));
-    let mut buf = Vec::new();
-    if gz.read_to_end(&mut buf).is_ok() && gz.header().is_some() {
-        take_member(
-            "main.tex",
-            buf,
-            &mut text,
-            &mut assets,
-            &mut used,
-            max_bytes,
-            &mut count,
-            max_files,
-        )?;
-        return Ok((text, assets));
-    }
-    Err("not a zip, tar, or gzip archive".into())
+    Ok(m.finish())
 }
 
 /// `(project_name, text, assets, main_path)` from an uploaded archive.
@@ -664,8 +680,9 @@ pub fn from_arxiv(
     if !resp.status().is_success() {
         return Err(IngestError(format!("arXiv download failed: HTTP {}", resp.status())).into());
     }
-    let data = resp
-        .bytes()
+    let mut data = Vec::new();
+    resp.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
         .map_err(|e| IngestError(format!("arXiv download failed: {e}")))?;
     if data.len() as u64 > max_bytes {
         return Err(IngestTooLarge(format!(
@@ -802,6 +819,90 @@ mod tests {
         }
         let err = extract_members(buf.get_ref(), 1_000_000, 3).unwrap_err();
         assert!(err.to_string().contains("max_archive_files"), "{err}");
+    }
+
+    fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, *data).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        w.write_all(data).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn plain_tar_bz2_long_names_and_single_gzipped_tex() {
+        let tex = format!("\\documentclass{{article}}\n{}", "hello ".repeat(300));
+        let long = format!("figures/{}.png", "a".repeat(120));
+        let tar = tar_of(&[("main.tex", tex.as_bytes()), (&long, b"x")]);
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        bz.write_all(&tar).unwrap();
+        for data in [tar.clone(), gz(&tar), bz.finish().unwrap()] {
+            let (text, assets) = extract_members(&data, 1 << 20, 10).unwrap();
+            assert_eq!(text["main.tex"], tex);
+            assert!(assets.contains_key(&long), "{:?}", assets.keys());
+        }
+        // arXiv serves a single-file paper as one gzipped .tex
+        let (text, _) = extract_members(&gz(tex.as_bytes()), 1 << 20, 10).unwrap();
+        assert_eq!(text["main.tex"], tex);
+        assert!(extract_members(&gz(b"%PDF-1.5 ..."), 1 << 20, 10).is_err());
+        assert!(extract_members(b"just some text", 1 << 20, 10).is_err());
+    }
+
+    #[test]
+    fn oversized_members_stop_at_the_budget() {
+        let big = vec![b'a'; 3 << 20];
+        let mut zip = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut zip);
+            w.start_file("a.tex", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(&big).unwrap();
+            w.finish().unwrap();
+        }
+        for data in [zip.into_inner(), gz(&tar_of(&[("a.tex", &big)])), gz(&big)] {
+            let err = extract_members(&data, 1 << 20, 10).unwrap_err();
+            assert!(err.downcast_ref::<IngestTooLarge>().is_some(), "{err}");
+        }
+        // a stream far past the budget is cut off even when nothing is kept
+        let huge = vec![0u8; 80 << 20];
+        let err = extract_members(&gz(&tar_of(&[("x.dat", &huge)])), 1 << 20, 10).unwrap_err();
+        assert!(err.downcast_ref::<IngestTooLarge>().is_some(), "{err}");
+    }
+
+    #[test]
+    fn unsafe_member_names_are_dropped() {
+        let tar = tar_of(&[
+            ("main.tex", b"x"),
+            (".git/hooks/a.tex", b"x"),
+            ("C:/b.tex", b"x"),
+        ]);
+        let (text, _) = extract_members(&tar, 1 << 20, 10).unwrap();
+        assert_eq!(text.keys().collect::<Vec<_>>(), vec!["main.tex"]);
+    }
+
+    #[test]
+    fn markdown_table_header_and_nested_list() {
+        let tex = markdown_to_latex(
+            "| Name | Score |\n|---|---|\n| a | 1 |\n\n- parent\n  - child\n",
+            None,
+        );
+        assert!(
+            tex.contains("\\hline\nName & Score \\\\\n\\hline\na & 1"),
+            "{tex}"
+        );
+        assert!(
+            tex.contains("\\item parent\n\\begin{itemize}\n\\item child\n"),
+            "{tex}"
+        );
     }
 
     #[test]

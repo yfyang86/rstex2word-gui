@@ -6,7 +6,7 @@
 //! `manual`, `merge`, `restore`) are never pruned; `auto` and `switch-*`
 //! checkpoints are capped at [`KEEP_CHECKPOINTS`] per project, oldest first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -17,6 +17,10 @@ use crate::workspace::Workspace;
 
 pub const KEEP_CHECKPOINTS: i64 = 150;
 const MILESTONES: [&str; 6] = ["save", "compile", "export", "manual", "merge", "restore"];
+
+/// Held by `create` (and so by the prune it runs): a new "content is stored
+/// elsewhere" row must not race the removal of that content.
+static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub struct SnapshotStore {
     pub db: Arc<Database>,
@@ -58,7 +62,8 @@ impl SnapshotStore {
         kind: &str,
         note: &str,
     ) -> Result<(Value, bool), String> {
-        let hashes = ws
+        let _writing = WRITING.lock();
+        let mut hashes = ws
             .hashes(pid)
             .ok_or_else(|| "project not found".to_string())?;
         if hashes.is_empty() {
@@ -105,6 +110,41 @@ impl SnapshotStore {
             .as_ref()
             .map(|h| vec![h.id.clone()])
             .unwrap_or_default();
+        // copy-on-write payload: content is stored only for a `(path, hash)`
+        // that no snapshot of the project holds yet
+        let stored: HashSet<(String, String)> = {
+            let conn = self.db.conn.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT f.path, f.hash FROM snapshot_files f \
+                     JOIN snapshots s ON s.id = f.snapshot_id \
+                     WHERE s.project_id = ?1 AND (f.content IS NOT NULL OR f.data IS NOT NULL)",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![pid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        // `(path, hash, is_binary, bytes to store)`
+        let mut rows: Vec<(String, String, bool, Option<Vec<u8>>)> = Vec::new();
+        for (path, (hash, is_binary)) in &hashes {
+            if stored.contains(&(path.clone(), hash.clone())) {
+                rows.push((path.clone(), hash.clone(), *is_binary, None));
+                continue;
+            }
+            // a file that vanished since the capture is left out altogether
+            let Some((file_binary, bytes)) = ws.file(pid, path).unwrap_or(None) else {
+                continue;
+            };
+            // the hash of what was actually read: it may have changed
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            rows.push((path.clone(), hash, file_binary, Some(bytes)));
+        }
+        hashes = rows
+            .iter()
+            .map(|(p, h, b, _)| (p.clone(), (h.clone(), *b)))
+            .collect();
         let mut manifest_obj = Map::new();
         for (path, (hash, _)) in &hashes {
             manifest_obj.insert(path.clone(), json!(hash));
@@ -112,49 +152,30 @@ impl SnapshotStore {
         let manifest = Value::Object(manifest_obj).to_string();
         {
             let conn = self.db.conn.lock();
-            conn.execute(
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute(
                 "INSERT INTO snapshots (id, project_id, kind, parents, note, manifest, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![sid, pid, kind, serde_json::to_string(&parents).unwrap(), note, manifest, ts],
             )
             .map_err(|e| e.to_string())?;
-            // copy-on-write payload: only files whose hash differs from parent
-            for (path, (hash, is_binary)) in &hashes {
-                let unchanged = parent
-                    .as_ref()
-                    .and_then(|h| h.manifest.get(path))
-                    .map(|h| h == hash)
-                    .unwrap_or(false);
-                if unchanged {
-                    conn.execute(
-                        "INSERT INTO snapshot_files (snapshot_id, path, hash, content, data, is_binary) \
-                         VALUES (?1, ?2, ?3, NULL, NULL, ?4)",
-                        params![sid, path, hash, *is_binary as i64],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    continue;
-                }
-                let Some((file_binary, bytes)) = ws.file(pid, path).unwrap_or(None) else {
-                    // vanished between capture and read: manifest keeps the hash
-                    continue;
+            for (path, hash, is_binary, bytes) in rows {
+                let (text, blob) = match bytes {
+                    Some(b) if is_binary => (None, Some(b)),
+                    Some(b) => (
+                        Some(String::from_utf8(b).map_err(|_| "file is not UTF-8")?),
+                        None,
+                    ),
+                    None => (None, None),
                 };
-                if file_binary {
-                    conn.execute(
-                        "INSERT INTO snapshot_files (snapshot_id, path, hash, content, data, is_binary) \
-                         VALUES (?1, ?2, ?3, NULL, ?4, 1)",
-                        params![sid, path, hash, bytes],
-                    )
-                    .map_err(|e| e.to_string())?;
-                } else {
-                    let text = String::from_utf8(bytes).map_err(|_| "file is not UTF-8")?;
-                    conn.execute(
-                        "INSERT INTO snapshot_files (snapshot_id, path, hash, content, data, is_binary) \
-                         VALUES (?1, ?2, ?3, ?4, NULL, 0)",
-                        params![sid, path, hash, text],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
+                tx.execute(
+                    "INSERT INTO snapshot_files (snapshot_id, path, hash, content, data, is_binary) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![sid, path, hash, text, blob, is_binary as i64],
+                )
+                .map_err(|e| e.to_string())?;
             }
+            tx.commit().map_err(|e| e.to_string())?;
         }
         self.prune(pid);
         Ok((
@@ -292,45 +313,39 @@ impl SnapshotStore {
         }))
     }
 
-    /// Resolve a file's content at a snapshot by walking the parent chain
-    /// until a row carries it (copy-on-write read).
+    /// Resolve a file's content at a snapshot. A copy-on-write row without
+    /// content takes it from whichever snapshot of the project stored that
+    /// `(path, hash)`, however long ago.
     pub fn resolve_file(&self, sid: &str, path: &str) -> Option<(bool, Vec<u8>)> {
         let conn = self.db.conn.lock();
-        let mut current = sid.to_string();
-        for _ in 0..64 {
-            // content is TEXT, data is BLOB — typing content as Vec<u8> would
-            // make rusqlite reject the row (silently, via optional())
-            let row: Option<(Option<String>, Option<Vec<u8>>, i64, String)> = conn
-                .query_row(
-                    "SELECT content, data, is_binary, parents FROM snapshot_files f \
-                     JOIN snapshots s ON s.id = f.snapshot_id WHERE f.snapshot_id = ?1 AND f.path = ?2",
-                    params![current, path],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .unwrap_or(None);
-            let (content, data, is_bin, parents) = match row {
-                // no row: the manifest is complete per snapshot — the file
-                // simply does not exist at this point in history
-                None => return None,
-                Some(v) => v,
-            };
-            if is_bin != 0 {
-                if let Some(blob) = data {
-                    return Some((true, blob));
-                }
-            } else if let Some(text) = content {
-                return Some((false, text.into_bytes()));
-            }
-            // copy-on-write hole: the content lives in an ancestor
-            let next: Option<String> = serde_json::from_str::<Value>(&parents)
-                .ok()
-                .and_then(|p| p.as_array().cloned())
-                .and_then(|a| a.first().cloned())
-                .and_then(|v| v.as_str().map(str::to_string));
-            current = next?;
-        }
-        None
+        // no row: the manifest is complete per snapshot — the file simply
+        // does not exist at this point in history
+        let (hash, is_binary, pid): (String, i64, String) = conn
+            .query_row(
+                "SELECT f.hash, f.is_binary, s.project_id FROM snapshot_files f \
+                 JOIN snapshots s ON s.id = f.snapshot_id \
+                 WHERE f.snapshot_id = ?1 AND f.path = ?2",
+                params![sid, path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None)?;
+        // content is TEXT, data is BLOB — typing content as Vec<u8> would
+        // make rusqlite reject the row (silently, via optional())
+        let (content, data): (Option<String>, Option<Vec<u8>>) = conn
+            .query_row(
+                "SELECT f.content, f.data FROM snapshot_files f \
+                 JOIN snapshots s ON s.id = f.snapshot_id \
+                 WHERE s.project_id = ?1 AND f.path = ?2 AND f.hash = ?3 \
+                 AND (f.content IS NOT NULL OR f.data IS NOT NULL) \
+                 ORDER BY f.snapshot_id = ?4 DESC LIMIT 1",
+                params![pid, path, hash, sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None)?;
+        let bytes = data.or_else(|| content.map(String::into_bytes))?;
+        Some((is_binary != 0, bytes))
     }
 
     /// The full tree at a snapshot: path → (is_binary, bytes).
@@ -349,7 +364,8 @@ impl SnapshotStore {
     }
 
     /// Restore a snapshot into the working set (replaces the project's files)
-    /// and flush. Returns the new `restore` snapshot.
+    /// and flush. The state being replaced is checkpointed first. Returns the
+    /// new `restore` snapshot.
     pub fn restore(&self, ws: &Workspace, sid: &str) -> Result<Value, String> {
         let meta = self.get(sid).ok_or("snapshot not found")?;
         let pid = meta["project_id"]
@@ -357,6 +373,24 @@ impl SnapshotStore {
             .ok_or("corrupt snapshot")?
             .to_string();
         let tree = self.resolve_tree(sid).ok_or("snapshot not readable")?;
+        // never delete a file just because its old content can't be read
+        let lost: Vec<&str> = meta["manifest"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(p, _)| !tree.contains_key(*p))
+            .map(|(p, _)| p.as_str())
+            .collect();
+        if !lost.is_empty() {
+            return Err(format!(
+                "snapshot is incomplete, nothing was changed (no content for {})",
+                lost.join(", ")
+            ));
+        }
+        // what is about to be overwritten must stay recoverable
+        if ws.hashes(&pid).is_some_and(|h| !h.is_empty()) {
+            self.create(ws, &pid, "manual", "before restore")?;
+        }
         // figure the current tree to know what to delete
         let current: Vec<String> = ws
             .hashes(&pid)
@@ -404,11 +438,9 @@ impl SnapshotStore {
             return;
         }
         for (id, _) in rows.into_iter().skip(KEEP_CHECKPOINTS as usize) {
-            let _ = conn.execute(
-                "DELETE FROM snapshot_files WHERE snapshot_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute("DELETE FROM snapshots WHERE id = ?1", params![id]);
+            if let Err(e) = drop_snapshot(&conn, pid, &id) {
+                eprintln!("pruning snapshot {id} failed: {e}");
+            }
         }
     }
 
@@ -444,6 +476,46 @@ impl SnapshotStore {
         }
         None
     }
+}
+
+/// Delete one snapshot, first handing content that only it stores to a
+/// snapshot that relies on it.
+fn drop_snapshot(conn: &Connection, pid: &str, sid: &str) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let owned: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT path, hash FROM snapshot_files WHERE snapshot_id = ?1 \
+             AND (content IS NOT NULL OR data IS NOT NULL)",
+        )?
+        .query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (path, hash) in owned {
+        // the other rows for this `(path, hash)`, content-bearing ones first
+        let heir: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT f.snapshot_id, f.content IS NOT NULL OR f.data IS NOT NULL \
+                 FROM snapshot_files f JOIN snapshots s ON s.id = f.snapshot_id \
+                 WHERE s.project_id = ?1 AND f.path = ?2 AND f.hash = ?3 AND f.snapshot_id != ?4 \
+                 ORDER BY 2 DESC LIMIT 1",
+                params![pid, path, hash, sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((heir, false)) = heir {
+            tx.execute(
+                "UPDATE snapshot_files SET (content, data) = \
+                 (SELECT content, data FROM snapshot_files WHERE snapshot_id = ?1 AND path = ?3) \
+                 WHERE snapshot_id = ?2 AND path = ?3",
+                params![sid, heir, path],
+            )?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM snapshot_files WHERE snapshot_id = ?1",
+        params![sid],
+    )?;
+    tx.execute("DELETE FROM snapshots WHERE id = ?1", params![sid])?;
+    tx.commit()
 }
 
 fn parse_manifest(s: &str) -> BTreeMap<String, String> {
@@ -618,5 +690,58 @@ mod tests {
         assert!(String::from_utf8(base.1)
             .unwrap()
             .starts_with("base content"));
+    }
+
+    fn checkpoints(st: &SnapshotStore, ws: &Workspace, pid: &str, n: i64) {
+        for i in 0..n {
+            ws.write_text(pid, "main.tex", &format!("edit {i}"));
+            st.create(ws, pid, "auto", "").unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_keeps_long_unchanged_files_through_chains_and_pruning() {
+        let (_app, ws, st, pid) = setup();
+        ws.write_text(&pid, "refs.bib", "@misc{a}");
+        // the content is stored by a checkpoint that will be pruned
+        st.create(&ws, &pid, "auto", "").unwrap();
+        checkpoints(&st, &ws, &pid, 70);
+        let (old, _) = st.create(&ws, &pid, "save", "").unwrap();
+        let old = old["id"].as_str().unwrap().to_string();
+        assert_eq!(st.resolve_tree(&old).unwrap().len(), 3);
+
+        checkpoints(&st, &ws, &pid, KEEP_CHECKPOINTS + 5);
+        ws.delete(&pid, "refs.bib");
+        ws.write_text(&pid, "main.tex", "unsaved work");
+        st.restore(&ws, &old).unwrap();
+        let files = ws.file_map(&pid).unwrap();
+        assert_eq!(files["refs.bib"], "@misc{a}");
+        assert_eq!(ws.file(&pid, "logo.png").unwrap().unwrap().1, [1, 2, 3]);
+
+        // the state restore replaced is itself recoverable
+        let before = st
+            .list(&pid, 5)
+            .into_iter()
+            .find(|s| s["note"] == "before restore")
+            .unwrap();
+        let (_, bytes) = st
+            .resolve_file(before["id"].as_str().unwrap(), "main.tex")
+            .unwrap();
+        assert_eq!(bytes, b"unsaved work");
+    }
+
+    #[test]
+    fn restore_of_an_incomplete_snapshot_changes_nothing() {
+        let (app, ws, st, pid) = setup();
+        let (s1, _) = st.create(&ws, &pid, "save", "").unwrap();
+        app.db
+            .conn
+            .lock()
+            .execute("UPDATE snapshot_files SET content = NULL", [])
+            .unwrap();
+        ws.write_text(&pid, "main.tex", "current");
+        let err = st.restore(&ws, s1["id"].as_str().unwrap()).unwrap_err();
+        assert!(err.contains("main.tex"), "{err}");
+        assert_eq!(ws.file_map(&pid).unwrap()["main.tex"], "current");
     }
 }

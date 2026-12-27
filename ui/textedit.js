@@ -47,7 +47,7 @@
         typeof f.content !== "string");
     if (!missing.length) return;
     // the project detail payload carries every text file's content
-    const d = await (await fetch(`/api/projects/${state.project.id}`)).json();
+    const d = await api("GET", `/api/projects/${state.project.id}`);
     for (const f of d.files || []) {
       if (typeof f.content === "string" && !(f.path in state.contents)) {
         state.contents[f.path] = f.content;
@@ -236,31 +236,26 @@
     const { re, error } = buildRe(query);
     if (error || !re) return;
     let touched = 0, replaced = 0;
+    const failed = [];
     for (const path of [...perFile.keys()]) {
       const text = fileText(path);
       if (text == null) continue;
-      const before = perFile.get(path) || 0;
-      const next = opts.regex ? text.replace(re, with_)
-        : text.split(query).join(with_);
+      const next = FindBar._pure.replaceMatches(text, re, with_, opts.regex);
       if (next === text) continue;
-      replaced += before;
-      touched++;
+      const n = (text.match(re) || []).length;
       state.contents[path] = next;
-      try {
-        const res = await api("PUT", `/api/projects/${state.project.id}/files/${path}`, {
-          content: next,
-          base_hash: state.baseHash[path] || null,
-        });
-        if (res && res.hash) state.baseHash[path] = res.hash;
-      } catch (e) {
-        // conflict or transient: keep the in-memory copy, let the editor's
-        // own save machinery resolve it when that file is opened
-        console.warn("textedit replace-all", path, e);
-      }
+      state.unsaved.add(path);
+      if (path === state.activeFile) { replaceEditorText(next); setDirty(true); markPreviewStale(); }
+      // a conflict or failure leaves the file marked unsaved
+      let saved = false;
+      try { saved = await queueSave(path, { background: true }); }
+      catch (e) { console.warn("textedit replace-all", path, e); }
+      if (saved) { replaced += n; touched++; } else failed.push(path);
     }
-    if (state.activeFile in state.contents) {
-      ta().value = state.contents[state.activeFile];
-      updateHighlight();
+    renderFiles();
+    if (failed.length) {
+      scheduleAutosave();   // a passing error clears itself
+      alert(`Not saved: ${failed.join(", ")}. The replacements there are kept as unsaved changes — open the file and press Save.`);
     }
     const count = $("#te-count");
     count.textContent = `Replaced ${replaced} in ${touched} file${touched === 1 ? "" : "s"}`;

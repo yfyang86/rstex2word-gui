@@ -663,8 +663,8 @@ function kgRenderLegend() {
   for (const n of KG.real) counts.set(n.group, (counts.get(n.group) || 0) + 1);
   $("#kg-legend").innerHTML = KG.groups
     .filter((g) => counts.get(g.id))
-    .map((g) => `<button class="kg-chip${KG.collapsed.has(g.id) ? " folded" : ""}" data-group="${g.id}" title="Click to fold / unfold this group">
-      <i style="background:${g.color}"></i>${esc(KG.groupTitle.get(g.id) || g.id)} · ${counts.get(g.id)}</button>`)
+    .map((g) => `<button class="kg-chip${KG.collapsed.has(g.id) ? " folded" : ""}" data-group="${esc(g.id)}" title="Click to fold / unfold this group">
+      <i style="background:${esc(g.color)}"></i>${esc(KG.groupTitle.get(g.id) || g.id)} · ${counts.get(g.id)}</button>`)
     .join("");
   $("#kg-legend").querySelectorAll("[data-group]").forEach((b) =>
     b.addEventListener("click", () => kgToggleGroup(b.dataset.group)));
@@ -983,7 +983,7 @@ function kgRenderSide(hits) {
     side.innerHTML = hits.length
       ? `<div class="kg-side-head">${hits.length} match${hits.length > 1 ? "es" : ""}</div>` +
         hits.slice(0, 30).map((n) =>
-          `<button class="kg-hit" data-id="${n.id}"><i style="background:${n.color}"></i><span>${n.label}</span><small>${n.kind || ""}</small></button>`).join("")
+          `<button class="kg-hit" data-id="${esc(n.id)}"><i style="background:${esc(n.color)}"></i><span>${esc(n.label)}</span><small>${esc(n.kind || "")}</small></button>`).join("")
       : `<div class="kg-side-head">no matches</div>`;
     side.querySelectorAll("[data-id]").forEach((b) =>
       b.addEventListener("click", () => kgSelect(b.dataset.id)));
@@ -995,14 +995,14 @@ function kgRenderSide(hits) {
     side.innerHTML = `<div class="kg-side-head">${KG_TITLES[KG.scope]} graph</div>
       <p class="kg-side-hint">Click a node for its details. Click a cluster cloud (or a legend chip) to fold it. Drag to move, scroll to zoom.</p>
       <div class="kg-side-head">Most connected</div>` +
-      top.map((x) => `<button class="kg-hit" data-id="${x.id}"><i style="background:${x.color}"></i><span>${x.label}</span><small>${x.degree || 0}</small></button>`).join("");
+      top.map((x) => `<button class="kg-hit" data-id="${esc(x.id)}"><i style="background:${esc(x.color)}"></i><span>${esc(x.label)}</span><small>${x.degree || 0}</small></button>`).join("");
     side.querySelectorAll("[data-id]").forEach((b) =>
       b.addEventListener("click", () => kgSelect(b.dataset.id)));
     return;
   }
   if (n._group) {
-    side.innerHTML = `<div class="kg-side-head kg-side-label">${n.label}</div>
-      <div class="kg-chips"><span class="kg-chip"><i style="background:${n.color}"></i>group</span>
+    side.innerHTML = `<div class="kg-side-head kg-side-label">${esc(n.label)}</div>
+      <div class="kg-chips"><span class="kg-chip"><i style="background:${esc(n.color)}"></i>group</span>
       <span class="kg-chip">${n.count} node${n.count > 1 ? "s" : ""}</span></div>
       <p class="kg-side-hint">${n.collapsed ? "Folded — its links are bundled onto this node." : "Click the node to fold this group into one node."}</p>
       <button class="btn-small btn-secondary" id="kg-fold">${n.collapsed ? "Unfold" : "Fold"}</button>`;
@@ -1017,22 +1017,22 @@ function kgRenderSide(hits) {
     if (!other) continue;
     (l.source === n.id ? out : inn).push({ l, other });
   }
-  const rel = (x) => `<button class="kg-rel" data-id="${x.other.id}">
+  const rel = (x) => `<button class="kg-rel" data-id="${esc(x.other.id)}">
       <span class="kg-rel-dir">${x.l.source === n.id ? "→" : "←"}</span>
-      <span class="kg-rel-kind">${x.l.label || x.l.relation}${(x.l._count || 1) > 1 ? ` ×${x.l._count}` : ""}</span>
-      <span class="kg-rel-node" style="color:${x.other.color}">${x.other.label}</span></button>`;
+      <span class="kg-rel-kind">${esc(x.l.label || x.l.relation)}${(x.l._count || 1) > 1 ? ` ×${x.l._count}` : ""}</span>
+      <span class="kg-rel-node" style="color:${esc(x.other.color)}">${esc(x.other.label)}</span></button>`;
   const chips = [];
-  if (n.kind) chips.push(`<span class="kg-chip">${KG_KIND_HINTS[n.kind] || n.kind}</span>`);
-  if (g) chips.push(`<span class="kg-chip"><i style="background:${g.color}"></i>${g.title || g.id}</span>`);
-  if (n.year) chips.push(`<span class="kg-chip">${n.year}</span>`);
-  if (n.cited) chips.push(`<span class="kg-chip" title="times cited in the document">cited ×${n.cited}</span>`);
+  if (n.kind) chips.push(`<span class="kg-chip">${esc(KG_KIND_HINTS[n.kind] || n.kind)}</span>`);
+  if (g) chips.push(`<span class="kg-chip"><i style="background:${esc(g.color)}"></i>${esc(g.title || g.id)}</span>`);
+  if (n.year) chips.push(`<span class="kg-chip">${esc(n.year)}</span>`);
+  if (n.cited) chips.push(`<span class="kg-chip" title="times cited in the document">cited ×${esc(n.cited)}</span>`);
   side.innerHTML = `
-    <div class="kg-side-head kg-side-label">${n.label}</div>
+    <div class="kg-side-head kg-side-label">${esc(n.label)}</div>
     <div class="kg-chips">${chips.join("")}</div>
-    ${n.note ? `<p class="kg-note">${n.note}</p>` : ""}
-    ${n.venue ? `<p class="kg-side-hint">${n.venue}</p>` : ""}
+    ${n.note ? `<p class="kg-note">${esc(n.note)}</p>` : ""}
+    ${n.venue ? `<p class="kg-side-hint">${esc(n.venue)}</p>` : ""}
     ${(n.refs || []).length ? `<div class="kg-side-head">Cites</div>
-      <div class="kg-chips">${n.refs.map((r) => `<code class="kg-ref">${r}</code>`).join("")}</div>` : ""}
+      <div class="kg-chips">${n.refs.map((r) => `<code class="kg-ref">${esc(r)}</code>`).join("")}</div>` : ""}
     ${out.length ? `<div class="kg-side-head">Links out</div>${out.map(rel).join("")}` : ""}
     ${inn.length ? `<div class="kg-side-head">Links in</div>${inn.map(rel).join("")}` : ""}
     ${!out.length && !inn.length ? `<p class="kg-side-hint">no links yet</p>` : ""}`;

@@ -43,6 +43,28 @@ impl ArtifactStore {
         id
     }
 
+    /// Record which account an artifact belongs to.
+    pub fn set_owner(&self, artifact_id: &str, owner: &str) {
+        let conn = self.db.conn.lock();
+        let _ = conn.execute(
+            "UPDATE artifacts SET owner_id = ?1 WHERE id = ?2",
+            params![owner, artifact_id],
+        );
+    }
+
+    /// The owning account, if the artifact exists and has one.
+    pub fn owner(&self, artifact_id: &str) -> Option<String> {
+        let conn = self.db.conn.lock();
+        conn.query_row(
+            "SELECT owner_id FROM artifacts WHERE id = ?1",
+            params![artifact_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .flatten()
+    }
+
     /// `(filename, content_type, bytes)` or `None` (missing/expired).
     pub fn get(&self, artifact_id: &str) -> Option<(String, String, Vec<u8>)> {
         self.evict_expired();

@@ -31,6 +31,27 @@ impl JobStore {
         self.get(&id).unwrap()
     }
 
+    /// Record which account started a job.
+    pub fn set_owner(&self, job_id: &str, owner: &str) {
+        let conn = self.db.conn.lock();
+        let _ = conn.execute(
+            "UPDATE jobs SET owner_id = ?1 WHERE id = ?2",
+            params![owner, job_id],
+        );
+    }
+
+    /// `(project_id, owner_id)` of a job, for access checks.
+    pub fn scope(&self, job_id: &str) -> Option<(Option<String>, Option<String>)> {
+        let conn = self.db.conn.lock();
+        conn.query_row(
+            "SELECT project_id, owner_id FROM jobs WHERE id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
     /// The job dict the SPA polls (`Job.public()`).
     pub fn get(&self, job_id: &str) -> Option<Value> {
         let conn = self.db.conn.lock();

@@ -70,7 +70,8 @@
     }
     const fd = new FormData();
     if (bytes) fd.append("file", bytes, filename);
-    const res = await fetch(path, { method: "POST", body: fd });
+    const tok = localStorage.getItem("tw_token");
+    const res = await fetch(path, { method: "POST", body: fd, headers: tok ? { Authorization: "Bearer " + tok } : {} });
     const j = await res.json().catch(() => ({}));
     if (!res.ok) throw new ApiError(j.detail || `upload ${path} failed (${res.status})`, res.status, j.detail);
     return j;

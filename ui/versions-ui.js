@@ -114,7 +114,8 @@ const VersionUI = {
     if (!state.project || !snapId) return;
     if (!confirm("Restore this version? The current files are replaced (a restore checkpoint is recorded first).")) return;
     try {
-      if (state.dirty) await saveActive(false);
+      // an unresolved edit would be merged back over the restored text
+      if (!(await flushSaves())) return;
       await api("POST", `/api/projects/${state.project.id}/snapshots/${snapId}/restore`, {});
       await openProject(state.project.id);   // reload contents + base hashes
       await this.render();

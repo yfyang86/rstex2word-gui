@@ -509,7 +509,11 @@ impl Workspace {
     pub fn invalidate(&self, pid: &str) {
         self.projects.write().remove(pid);
         self.mat.lock().remove(pid);
-        let _ = std::fs::remove_dir_all(self.mat_dir(pid));
+        // `pid` can come straight from a request path: only ever delete a
+        // directory that sits directly under `mat/`
+        if !pid.contains('/') && crate::safepath::is_safe(pid) {
+            let _ = std::fs::remove_dir_all(self.mat_dir(pid));
+        }
     }
 
     // -- durability -----------------------------------------------------------
@@ -552,50 +556,18 @@ impl Workspace {
         if texts.is_empty() && blobs.is_empty() && deleted.is_empty() {
             return 0;
         }
-        let ts = crate::db::now();
-        let n = {
-            let conn = self.db.conn.lock();
-            let tx = conn.unchecked_transaction().expect("begin flush tx");
-            let mut n = 0usize;
-            for path in &deleted {
-                let _ = tx.execute(
-                    "DELETE FROM files WHERE project_id = ?1 AND path = ?2",
-                    params![pid, path],
-                );
-                n += 1;
+        let n = match self.persist(pid, &texts, &blobs, &deleted) {
+            Ok(Some(n)) => n,
+            // the project was deleted under us: drop the stale entry
+            Ok(None) => {
+                map.remove(pid);
+                return 0;
             }
-            for (path, content) in &texts {
-                tx.execute(
-                    "INSERT INTO files (project_id, path, content, data, is_binary, updated_at) \
-                     VALUES (?1, ?2, ?3, NULL, 0, ?4) \
-                     ON CONFLICT(project_id, path) DO UPDATE SET \
-                     content = excluded.content, data = NULL, is_binary = 0, \
-                     updated_at = excluded.updated_at",
-                    params![pid, path, content, ts],
-                )
-                .expect("upsert text");
-                n += 1;
+            // stays dirty, so the next trigger retries
+            Err(e) => {
+                eprintln!("flush of project {pid} failed: {e}");
+                return 0;
             }
-            for (path, data) in &blobs {
-                tx.execute(
-                    "INSERT INTO files (project_id, path, content, data, is_binary, updated_at) \
-                     VALUES (?1, ?2, '', ?3, 1, ?4) \
-                     ON CONFLICT(project_id, path) DO UPDATE SET \
-                     content = '', data = excluded.data, is_binary = 1, \
-                     updated_at = excluded.updated_at",
-                    params![pid, path, data, ts],
-                )
-                .expect("upsert blob");
-                n += 1;
-            }
-            if n > 0 {
-                let _ = tx.execute(
-                    "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
-                    params![ts, pid],
-                );
-            }
-            tx.commit().expect("commit flush tx");
-            n
         };
         for path in texts
             .iter()
@@ -608,6 +580,66 @@ impl Workspace {
         }
         ws.deleted.clear();
         n
+    }
+
+    /// The transaction behind [`Workspace::flush`]. `Ok(None)` when the
+    /// project row no longer exists.
+    fn persist(
+        &self,
+        pid: &str,
+        texts: &[(String, String)],
+        blobs: &[(String, Vec<u8>)],
+        deleted: &[String],
+    ) -> rusqlite::Result<Option<usize>> {
+        let ts = crate::db::now();
+        let conn = self.db.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let known: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM projects WHERE id = ?1",
+            params![pid],
+            |r| r.get(0),
+        )?;
+        if known == 0 {
+            return Ok(None);
+        }
+        let mut n = 0usize;
+        for path in deleted {
+            tx.execute(
+                "DELETE FROM files WHERE project_id = ?1 AND path = ?2",
+                params![pid, path],
+            )?;
+            n += 1;
+        }
+        for (path, content) in texts {
+            tx.execute(
+                "INSERT INTO files (project_id, path, content, data, is_binary, updated_at) \
+                 VALUES (?1, ?2, ?3, NULL, 0, ?4) \
+                 ON CONFLICT(project_id, path) DO UPDATE SET \
+                 content = excluded.content, data = NULL, is_binary = 0, \
+                 updated_at = excluded.updated_at",
+                params![pid, path, content, ts],
+            )?;
+            n += 1;
+        }
+        for (path, data) in blobs {
+            tx.execute(
+                "INSERT INTO files (project_id, path, content, data, is_binary, updated_at) \
+                 VALUES (?1, ?2, '', ?3, 1, ?4) \
+                 ON CONFLICT(project_id, path) DO UPDATE SET \
+                 content = '', data = excluded.data, is_binary = 1, \
+                 updated_at = excluded.updated_at",
+                params![pid, path, data, ts],
+            )?;
+            n += 1;
+        }
+        if n > 0 {
+            tx.execute(
+                "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+                params![ts, pid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(n))
     }
 
     /// Flush every dirty project (trigger events, app quit, tests).
@@ -691,6 +723,12 @@ impl Workspace {
         pid: &str,
         files: &BTreeMap<String, String>,
     ) -> std::io::Result<PathBuf> {
+        // rows stored before the write routes checked paths, or written by
+        // another route, must not reach the filesystem either
+        for path in files.keys() {
+            crate::safepath::check(path)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        }
         let dir = self.mat_dir(pid);
         std::fs::create_dir_all(&dir)?;
         if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -868,6 +906,48 @@ mod tests {
             .modified()
             .unwrap();
         assert_eq!(m1, m2, "unchanged file must not be rewritten");
+    }
+
+    #[test]
+    fn materialize_refuses_paths_outside_its_dir() {
+        let (_db, w, pid) = setup();
+        let victim = std::env::temp_dir().join(format!("tw-victim-{}", uuid::Uuid::new_v4()));
+        for bad in [victim.display().to_string(), "../../escape.tex".to_string()] {
+            let files = BTreeMap::from([(bad.clone(), "x".to_string())]);
+            assert!(w.materialize(&pid, &files).is_err(), "{bad}");
+        }
+        assert!(!victim.exists());
+    }
+
+    #[test]
+    fn invalidate_only_removes_materialization_dirs() {
+        let (_db, w, pid) = setup();
+        let victim = std::env::temp_dir().join(format!("tw-victim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&victim).unwrap();
+        w.materialize(&pid, &BTreeMap::new()).unwrap();
+        for bad in [victim.display().to_string(), "..".into(), ".".into()] {
+            w.invalidate(&bad);
+        }
+        assert!(victim.exists());
+        assert!(w.mat_dir(&pid).exists());
+        w.invalidate(&pid);
+        assert!(!w.mat_dir(&pid).exists());
+        let _ = std::fs::remove_dir_all(victim);
+    }
+
+    #[test]
+    fn flush_drops_a_project_deleted_underneath_it() {
+        let (db, w, a) = setup();
+        let b = new_project(&db);
+        assert!(w.write_text(&a, "main.tex", "unsaved"));
+        assert!(w.write_text(&b, "main.tex", "keep me"));
+        assert!(ProjectStore::new(db.clone()).delete(&a));
+        w.flush_all();
+        assert!(w.file_map(&a).is_none());
+        assert_eq!(
+            ProjectStore::new(db.clone()).file_map(&b)["main.tex"],
+            "keep me"
+        );
     }
 
     #[test]

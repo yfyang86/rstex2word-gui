@@ -13,7 +13,7 @@ no server, no Python/Node at runtime. For macOS it produces a signed
 Artifacts land in `standalone/dist/` (gitignored):
 
 - `Tex Word Studio.app` — self-contained: the SPA is embedded in the binary,
-  the `tex2word` 2.0.0 converter is compiled in, figures use the system TeX
+  the `tex2word` 2.5.0 converter is compiled in, figures use the system TeX
   toolchain if installed (graceful placeholders otherwise).
 - `Tex Word Studio_<version>_<arch>.dmg` — the distributable image.
 

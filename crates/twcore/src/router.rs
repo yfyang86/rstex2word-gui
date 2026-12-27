@@ -13,7 +13,7 @@ use crate::{jobs::JobStore, App};
 
 /// The engine version reported by `/api/health` / `/api/config`. The crate
 /// doesn't export a version const; keep in sync with the `tex2word` dep.
-pub const ENGINE_VERSION: &str = "2.4.0";
+pub const ENGINE_VERSION: &str = "2.5.0";
 
 /// The FastAPI `HTTPException` equivalent.
 #[derive(Debug, thiserror::Error)]

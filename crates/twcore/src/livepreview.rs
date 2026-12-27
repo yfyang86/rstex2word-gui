@@ -24,7 +24,7 @@ fn global_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|def|gdef|edef|xdef|let|(?:re)?newenvironment|newtheorem|theoremstyle|DeclareMathOperator|definecolor|colorlet|newacronym|newglossaryentry|newcounter|setcounter|addtocounter|stepcounter|refstepcounter|numberwithin|counterwithin|appendix|bibliography|printbibliography|bibliographystyle|addbibresource|nocite|maketitle|title|author|date|twocolumn|onecolumn|tableofcontents|listoffigures|listoftables|makeatletter|makeatother|usepackage|documentclass|if(?!f(?![A-Za-z@]))[A-Za-z]*|fi|else|ac|acp|acs|acl|acf|acsp|aclp|acfp|Ac|Acp|Acl|Acf|Acs|iac|Iac|acro|acrshort|acrlong|acrfull|gls|Gls|GLS|glspl|Glspl|GLSpl|glsentry[A-Za-z]*)(?![A-Za-z@])|\\begin\s*\{(?:abstract|thebibliography|multicols\*?|document)\}",
+            r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|def|gdef|edef|xdef|let|(?:re)?newenvironment|newtheorem|theoremstyle|DeclareMathOperator|definecolor|colorlet|newacronym|newglossaryentry|newcounter|setcounter|addtocounter|stepcounter|refstepcounter|numberwithin|counterwithin|appendix|bibliography|printbibliography|bibliographystyle|addbibresource|nocite|maketitle|title|author|date|twocolumn|onecolumn|tableofcontents|listoffigures|listoftables|makeatletter|makeatother|usepackage|documentclass|if(?!f(?![A-Za-z@]))[A-Za-z]*|fi|else|ac|acp|acs|acl|acf|acsp|aclp|acfp|Ac|Acp|Acl|Acf|Acs|iac|Iac|sisetup|setcitestyle|bibpunct|citestyle|AtBeginDocument|AtEndDocument|acro|acrshort|acrlong|acrfull|gls|Gls|GLS|glspl|Glspl|GLSpl|glsentry[A-Za-z]*)(?![A-Za-z@])|\\begin\s*\{(?:abstract|thebibliography|multicols\*?|document)\}",
         )
         .unwrap()
     })
@@ -34,7 +34,7 @@ fn def_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|def|gdef|edef|xdef|let|(?:re)?newenvironment|newtheorem|theoremstyle|DeclareMathOperator|definecolor|colorlet|newacronym|newglossaryentry|newtcolorbox|newmdenv|newcounter)(?![A-Za-z@])",
+            r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|def|gdef|edef|xdef|let|(?:re)?newenvironment|newtheorem|theoremstyle|DeclareMathOperator|definecolor|colorlet|newacronym|newglossaryentry|newtcolorbox|newmdenv|newcounter|sisetup)(?![A-Za-z@])",
         )
         .unwrap()
     })
@@ -64,6 +64,45 @@ fn bib_marker_re() -> &'static Regex {
     })
 }
 
+/// A heading number set by hand: later headings count from it.
+fn section_counter_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\\(?:setcounter|addtocounter)\s*\{(?:part|chapter|section|subsection|subsubsection)\}",
+        )
+        .unwrap()
+    })
+}
+
+fn sectioning_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\\(?:part|chapter|section|subsection|subsubsection)(?![A-Za-z@])").unwrap()
+    })
+}
+
+/// Whether one of the `changed` chunks lies inside an `\if0`/`\iffalse` block
+/// opened by an earlier chunk (a partial parse would show the disabled text).
+fn in_disabled_block<'a>(chunks: impl Iterator<Item = &'a str>, changed: &BTreeSet<usize>) -> bool {
+    static OPEN: OnceLock<Regex> = OnceLock::new();
+    static CLOSE: OnceLock<Regex> = OnceLock::new();
+    let open_re = OPEN.get_or_init(|| Regex::new(r"\\(?:iffalse|if0)(?![A-Za-z@])").unwrap());
+    let close_re = CLOSE.get_or_init(|| Regex::new(r"\\fi(?![A-Za-z@])").unwrap());
+    let mut open = false;
+    for (j, text) in chunks.enumerate() {
+        if open && changed.contains(&j) {
+            return true;
+        }
+        let opens = open_re.find_iter(text).count();
+        let closes = close_re.find_iter(text).count();
+        if opens != closes {
+            open = opens > closes;
+        }
+    }
+    false
+}
+
 fn chunk_hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex()[..12].to_string()
 }
@@ -91,7 +130,7 @@ fn visit(blocks: &[Block], f: &mut dyn FnMut(Node<'_>)) {
                     }
                 }
                 Block::Table(t) => {
-                    if let Some(cap) = &t.caption {
+                    for cap in t.caption.iter().chain(&t.subcaption) {
                         vinl(cap, f);
                     }
                     for row in &t.rows {
@@ -147,23 +186,23 @@ fn visit(blocks: &[Block], f: &mut dyn FnMut(Node<'_>)) {
     vblocks(blocks, f);
 }
 
+/// What makes two citations render alike: keys, mode, pre/post notes, and the
+/// bare (`\cite`) and starred forms.
+type CiteKey = (Vec<String>, String, String, String, bool, bool);
+
 /// The Cite nodes the citation pass formats, in walk order.
-fn engine_cites(blocks: &[Block]) -> Vec<((Vec<String>, String, String, String), Option<String>)> {
+fn engine_cites(blocks: &[Block]) -> Vec<(CiteKey, Option<String>)> {
     // (cite_key, rendered) pairs in walk order — owned, to keep lifetimes simple
-    let mut out: Vec<((Vec<String>, String, String, String), Option<String>)> = Vec::new();
-    let sp = |v: &Option<String>| sourcemap::strip_markers(v.as_deref().unwrap_or("")).to_string();
+    let mut out: Vec<(CiteKey, Option<String>)> = Vec::new();
     visit(blocks, &mut |n| {
         if let Node::I(Inline::Cite(c)) = n {
-            out.push((
-                (c.keys.clone(), c.mode.clone(), sp(&c.prefix), sp(&c.suffix)),
-                c.rendered.clone(),
-            ));
+            out.push((cite_key(c), c.rendered.clone()));
         }
     });
     out
 }
 
-fn cite_order(cites: &[((Vec<String>, String, String, String), Option<String>)]) -> Vec<String> {
+fn cite_order(cites: &[(CiteKey, Option<String>)]) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for ((keys, ..), _) in cites {
         for k in keys {
@@ -175,12 +214,14 @@ fn cite_order(cites: &[((Vec<String>, String, String, String), Option<String>)])
     seen
 }
 
-fn cite_key(c: &tex2word_ir::Cite) -> (Vec<String>, String, String, String) {
+fn cite_key(c: &tex2word_ir::Cite) -> CiteKey {
     (
         c.keys.clone(),
         c.mode.clone(),
         sourcemap::strip_markers(c.prefix.as_deref().unwrap_or("")).to_string(),
         sourcemap::strip_markers(c.suffix.as_deref().unwrap_or("")).to_string(),
+        c.bare,
+        c.full,
     )
 }
 
@@ -348,8 +389,13 @@ struct Session {
     chunks: Vec<ChunkState>,
     meta: tex2word_ir::DocumentMeta,
     book: bool,
+    /// cross-reference data only a full parse sees whole (`Document`'s
+    /// `label_aliases`, `sub_labels` and `cref`)
+    label_aliases: tex2word_ir::Dict<String>,
+    sub_labels: tex2word_ir::Dict<Vec<String>>,
+    cref: tex2word_ir::Value,
     report: tex2word_ir::ConversionReport,
-    cite_map: HashMap<(Vec<String>, String, String, String), Option<String>>,
+    cite_map: HashMap<CiteKey, Option<String>>,
     cite_order: Vec<String>,
     tail: Vec<Block>,
     spans: Vec<(usize, usize)>,
@@ -371,6 +417,9 @@ impl Session {
             chunks: Vec::new(),
             meta: Default::default(),
             book: false,
+            label_aliases: Default::default(),
+            sub_labels: Default::default(),
+            cref: tex2word_ir::Value::Object(Vec::new()),
             report: Default::default(),
             cite_map: HashMap::new(),
             cite_order: Vec::new(),
@@ -526,6 +575,9 @@ impl PreviewEngine {
         s.suffix = inst.suffix.clone();
         s.meta = doc.meta.clone();
         s.book = doc.book;
+        s.label_aliases = doc.label_aliases.clone();
+        s.sub_labels = doc.sub_labels.clone();
+        s.cref = doc.cref.clone();
         s.report = report;
         let cites = engine_cites(&blocks);
         s.cite_map.clear();
@@ -609,6 +661,28 @@ impl PreviewEngine {
                     );
                 }
             }
+        }
+        let changed: BTreeSet<usize> = changed_new.iter().copied().collect();
+        if in_disabled_block(inst.chunks.iter().map(|c| c.text.as_str()), &changed) {
+            return (
+                None,
+                0.0,
+                Some("the edit is inside a disabled block".into()),
+                0,
+            );
+        }
+        let matches = |re: &Regex, t: &str| re.is_match(t).unwrap_or(false);
+        if inst
+            .chunks
+            .iter()
+            .any(|c| matches(section_counter_re(), &c.text))
+            && changed_old
+                .iter()
+                .map(|&i| s.chunks[i].text.as_str())
+                .chain(changed_new.iter().map(|&j| inst.chunks[j].text.as_str()))
+                .any(|t| matches(sectioning_re(), t))
+        {
+            return (None, 0.0, Some("section numbers are set by hand".into()), 0);
         }
         let limit = 12usize.max(inst.chunks.len() / 4);
         if changed_new.len() > limit {
@@ -761,7 +835,9 @@ impl PreviewEngine {
             meta: s.meta.clone(),
             book: s.book,
             labels: Default::default(),
-            label_aliases: Default::default(),
+            label_aliases: s.label_aliases.clone(),
+            sub_labels: s.sub_labels.clone(),
+            cref: s.cref.clone(),
         };
         let mut throwaway = tex2word_ir::ConversionReport::new();
         tex2word_ir::crossref::resolve_crossrefs(&mut doc, &mut throwaway);
@@ -953,19 +1029,43 @@ fn visit_mut(blocks: &mut [Block], f: &mut dyn FnMut(NodeMut<'_>)) {
                 Block::ItemList(l) => {
                     for it in &mut l.items {
                         vblocks(&mut it.blocks, f);
+                        if let Some(term) = &mut it.term {
+                            vinl(term, f);
+                        }
                     }
                 }
                 Block::Table(t) => {
+                    for cap in t.caption.iter_mut().chain(&mut t.subcaption) {
+                        vinl(cap, f);
+                    }
                     for row in &mut t.rows {
                         for cell in &mut row.cells {
                             vblocks(&mut cell.blocks, f);
                         }
                     }
                 }
-                Block::Figure(fig) => vblocks(&mut fig.blocks, f),
+                Block::Figure(fig) => {
+                    if let Some(cap) = &mut fig.caption {
+                        vinl(cap, f);
+                    }
+                    vblocks(&mut fig.blocks, f);
+                    for sub in &mut fig.subfigures {
+                        if let Some(cap) = &mut sub.caption {
+                            vinl(cap, f);
+                        }
+                    }
+                }
                 Block::Quote(q) => vblocks(&mut q.blocks, f),
-                Block::Theorem(t) => vblocks(&mut t.blocks, f),
+                Block::Theorem(t) => {
+                    if let Some(title) = &mut t.title {
+                        vinl(title, f);
+                    }
+                    vblocks(&mut t.blocks, f);
+                }
                 Block::Algorithm(a) => {
+                    if let Some(cap) = &mut a.caption {
+                        vinl(cap, f);
+                    }
                     for l in &mut a.lines {
                         vinl(&mut l.inlines, f);
                     }
@@ -1151,6 +1251,50 @@ mod tests {
             .unwrap();
         assert_eq!(second["mode"], "full");
         assert_eq!(second["reason"], "the preamble changed");
+    }
+
+    fn quick_after(main: &str, from: &str, to: &str) -> Value {
+        let eng = PreviewEngine::default();
+        let key = ("k".to_string(), "main.tex".to_string(), String::new());
+        let render = |src: &str, mode: &str, rev: Option<u64>| {
+            eng.render(
+                key.clone(),
+                &files_with(src),
+                false,
+                mode,
+                rev,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        render(main, "full", None);
+        render(&main.replace(from, to), "quick", None)
+    }
+
+    #[test]
+    fn quick_mode_keeps_full_parse_answers() {
+        // a citation in a caption keeps its number from the whole document
+        let main = "\\documentclass{article}\n\\begin{document}\nFirst \\cite{a}.\n\n\\begin{figure}\\caption{From \\cite{b}}\\end{figure}\n\n\\begin{thebibliography}{9}\n\\bibitem{a} A.\n\\bibitem{b} B.\n\\end{thebibliography}\n\\end{document}\n";
+        let data = quick_after(main, "From", "Taken from");
+        assert_eq!(data["mode"], "quick", "{data}");
+        let segments = data["segments"].to_string();
+        assert!(
+            segments.contains("Taken from") && segments.contains("[2]"),
+            "{data}"
+        );
+
+        // \setcounter in an untouched chunk changes a later heading's number
+        let main = "\\documentclass{article}\n\\begin{document}\n\\setcounter{section}{3}\n\nText.\n\n\\section{Four}\n\nMore.\n\\end{document}\n";
+        let data = quick_after(main, "{Four}", "{The fourth}");
+        assert_eq!(data["mode"], "full", "{data}");
+        assert_eq!(data["outline"][0]["number"], "4", "{data}");
+
+        // editing inside \if0 ... \fi must not show the disabled text
+        let main = "\\documentclass{article}\n\\begin{document}\nShown.\n\n\\if0\n\nHidden one.\n\n\\fi\n\nTail.\n\\end{document}\n";
+        let data = quick_after(main, "Hidden one", "Hidden two");
+        assert!(!data.to_string().contains("Hidden two"), "{data}");
     }
 
     #[test]

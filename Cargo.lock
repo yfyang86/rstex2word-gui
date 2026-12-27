@@ -4391,9 +4391,9 @@ dependencies = [
 
 [[package]]
 name = "tex2word"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "296c574db363eb839fe193b00e4885bf4a30ad22100c4dccce750b7eab202fac"
+checksum = "6c5d37dbe7f66226fc6bcc55d486dea035a8b0d79fea0449140c8b92bf628e5e"
 dependencies = [
  "tex2word-backend",
  "tex2word-bib",
@@ -4407,9 +4407,9 @@ dependencies = [
 
 [[package]]
 name = "tex2word-backend"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34e08de564c8d02eb1f5c9e1823e4565ae5fcb3ef51cb10553df55a027fabca4"
+checksum = "6addd27f9065407c33f0f739c454895b3d4ec8dbce7c4a66166d284c84827197"
 dependencies = [
  "tex2word-bib",
  "tex2word-ir",
@@ -4419,9 +4419,9 @@ dependencies = [
 
 [[package]]
 name = "tex2word-bib"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e92cc546c010b5e3af94f4348c4beaeaecf5c02b2de1ebb0d2e1bc37bd8473a"
+checksum = "0c25fcf9318648d7299e08f0add8f4dcc6290f258d95f4908b09666d9bac502b"
 dependencies = [
  "tex2word-ir",
  "tex2word-latexwalker",
@@ -4429,9 +4429,9 @@ dependencies = [
 
 [[package]]
 name = "tex2word-frontend"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08d40db7672ca9b9be34869a3a82ad18532c59edae9d29662556cb6f1bdf2e7"
+checksum = "7206b17c98015239dbf2102cb98bcd565f544466686c5d5f38a8b8e73f29c7cd"
 dependencies = [
  "tex2word-bib",
  "tex2word-ir",
@@ -4442,33 +4442,33 @@ dependencies = [
 
 [[package]]
 name = "tex2word-ir"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16df3a4100ce0285b64e7420ae6ba853dfc8dc35804aeebb16a5218212c56f78"
+checksum = "c09131a0c1c0961711e874997d7a627dbd02d14aeb13817319bb0fe56644f015"
 
 [[package]]
 name = "tex2word-latex"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a550f121c5e743e4d2d6ed4ddd81bd7dec1bde4308c28e243b301da2627382cf"
+checksum = "8276c3289f53639be20d095b3363fc427a104a8baf23fdb0000701e9e368e974"
 dependencies = [
  "tex2word-ir",
 ]
 
 [[package]]
 name = "tex2word-latexwalker"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8501e31d4c6d320b6809831e285a277411729c14345d38d9d2bf99bfefef6d1"
+checksum = "956992601b73e94dd534d56cee7205a74577bbdaf7007a94a6156ca5a061ab58"
 dependencies = [
  "tex2word-ir",
 ]
 
 [[package]]
 name = "tex2word-math"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36727e980a0d1a5349aa47c7c533bb389bd65e45a007b5e7a3e529a194e64763"
+checksum = "a831c020a5127b58be1ea3a1c443e38ea7c7021f47b773f0ef05796246acf048"
 dependencies = [
  "tex2word-ir",
  "tex2word-ooxml",
@@ -4476,15 +4476,15 @@ dependencies = [
 
 [[package]]
 name = "tex2word-ooxml"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bd6bddc7abc7e32d853746834705177a9eee35e727e75e87e8b6baa740254f2"
+checksum = "20d04453dbbe7c772b0265453da45f4be3975996e09a8fc604924260c50897a3"
 
 [[package]]
 name = "tex2word-validate"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69a742734ae2bc126023ea89526d1ad59e59a516340627fb4e42f4be3ae206f2"
+checksum = "f3a5568ec9ef1b7d261314e980407efb078a78b5ed3aebef4b9bae1ce0215bce"
 dependencies = [
  "tex2word-ir",
  "tex2word-ooxml",
@@ -4864,6 +4864,7 @@ dependencies = [
  "tex2word-bib",
  "tex2word-frontend",
  "tex2word-ir",
+ "tex2word-math",
  "tex2word-validate",
  "thiserror 2.0.21",
  "toml 0.8.2",

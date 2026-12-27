@@ -10,6 +10,16 @@ deviation from upstream.
 ## Features
 
 
+![illustration](./assets/tex2wordGUI.gif)
+
+- Permission binding, autocomplete optimization, new Outline
+- Cache optimization for fully in-memory operations, large ZIP document support, preset template support
+- Visual symbols
+- Visual table editing (product logic replication and reimplementation)
+- Visual TikZ editing (MIT, Tikz-Editor)
+- LLM KG Agent
+- Agent Loop (simplified Pi, LLM KG mode, Agent mode) | Skill | LLM Provider
+- Multilingual support
 
 
 ## Layout

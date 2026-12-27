@@ -1,0 +1,28 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node
+node_modules/
+
+# Tauri
+src-tauri/gen/
+
+# the embedded TikZ editor bundle (built by scripts/build_tikz_editor.sh)
+ui/vendor/
+
+# standalone packaging output
+standalone/dist/
+
+# local runtime data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+config.toml
+server.log
+
+# macOS / editor
+.DS_Store
+.cache/
+.zcode/

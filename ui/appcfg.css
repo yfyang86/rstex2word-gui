@@ -1,0 +1,58 @@
+/* ── App settings dialog (settings-ui.js) — follows the modal-card family ── */
+
+.appcfg-card { width: 480px; }
+
+.appcfg-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 14px; }
+.appcfg-head .ic {
+  flex: none; width: 30px; height: 30px; border-radius: 8px;
+  background: var(--accent-service-bg, #eef); color: var(--accent, #2b579a);
+  display: flex; align-items: center; justify-content: center;
+}
+.appcfg-head h3 { margin: 0; }
+.appcfg-sub { margin: 2px 0 0; }
+
+.appcfg-section { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-top: 4px; }
+.appcfg-section-title { font-size: 12.5px; font-weight: 600; color: var(--text-1); display: flex; align-items: center; gap: 8px; }
+.appcfg-section-title .ic { color: var(--text-3); display: inline-flex; }
+
+.appcfg-row { display: flex; gap: 10px; align-items: center; margin-top: 10px; }
+.appcfg-row input[type="text"] { flex: 1; font-family: var(--mono); font-size: 12px; }
+
+/* a proper switch, in the app's rounded vocabulary */
+.appcfg-switch { flex: none; display: inline-flex; align-items: center; cursor: pointer; }
+.appcfg-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.appcfg-track {
+  width: 34px; height: 20px; border-radius: 999px; background: var(--bg-shell);
+  border: 1px solid var(--border); position: relative; transition: background .15s, border-color .15s;
+}
+.appcfg-track::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
+  background: var(--text-3); transition: transform .15s, background .15s;
+}
+.appcfg-switch input:checked + .appcfg-track { background: var(--accent, #2b579a); border-color: var(--accent, #2b579a); }
+.appcfg-switch input:checked + .appcfg-track::after { transform: translateX(14px); background: #fff; }
+.appcfg-switch input:focus-visible + .appcfg-track { box-shadow: var(--shadow-focus); }
+
+.appcfg-desc { font-size: 11.5px; color: var(--text-3); margin: 8px 0 0; line-height: 1.5; }
+.appcfg-desc code { font-family: var(--mono); font-size: 10.5px; background: var(--bg-shell); border-radius: 4px; padding: 1px 4px; }
+
+.appcfg-status {
+  display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-3);
+  margin-top: 10px; min-height: 16px;
+}
+.appcfg-status .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-4); flex: none; }
+.appcfg-status.on { color: var(--ok, #1a7f37); }
+.appcfg-status.on .dot { background: var(--ok, #1a7f37); }
+.appcfg-status.busy .dot { background: var(--warning, #c98a00); animation: appcfg-pulse 1s infinite alternate; }
+.appcfg-status.err { color: var(--danger, #c0392b); }
+.appcfg-status.err .dot { background: var(--danger, #c0392b); }
+@keyframes appcfg-pulse { from { opacity: .4 } to { opacity: 1 } }
+
+.appcfg-test { border: none; background: none; font-size: 11.5px; color: var(--accent, #2b579a); cursor: pointer; padding: 0; margin-left: auto; }
+.appcfg-test:hover { text-decoration: underline; }
+.appcfg-test:disabled { color: var(--text-4); cursor: default; text-decoration: none; }
+
+.appcfg-note { margin: 8px 0 0; }
+.appcfg-note:empty { display: none; }
+
+.appcfg-modal-actions { margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px; }
